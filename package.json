@@ -1,0 +1,18 @@
+{
+  "name": "shunfeng-driver",
+  "private": true,
+  "version": "1.0.0",
+  "description": "《顺风老司机》竖屏手机网约车/顺风车模拟驾驶与经营小游戏",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3",
+    "vitest": "^2.1.8"
+  }
+}

@@ -2,7 +2,7 @@
   "name": "shunfeng-driver",
   "private": true,
   "version": "1.0.0",
-  "description": "《顺风老司机》竖屏手机网约车/顺风车模拟驾驶与经营小游戏",
+  "description": "《顺风老司机·晴汐港》横屏 3D 港口出租车游戏",
   "type": "module",
   "scripts": {
     "dev": "vite",

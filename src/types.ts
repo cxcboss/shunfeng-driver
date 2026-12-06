@@ -379,6 +379,9 @@ export interface DrivingHudState {
   doorsLocked: boolean;
   doorOpen: boolean;
   wipersOn: boolean;
+  hornActive: boolean;
+  navTurnType: 'straight' | 'left' | 'right' | 'arrive' | 'uturn';
+  navText: string;
   boardingStatus: BoardingStatus;
   boardingPrompt?: string;
   steerAngleRad: number; // 方向盘视觉转角

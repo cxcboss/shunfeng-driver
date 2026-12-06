@@ -10,6 +10,7 @@ export class AudioEngine {
   private sfxGain: GainNode | null = null;
   private engineOsc: OscillatorNode | null = null;
   private engineSubOsc: OscillatorNode | null = null;
+  private hornNodes: { oscs: OscillatorNode[]; gain: GainNode } | null = null;
   private muted = false;
   private engineRunning = false;
 
@@ -92,6 +93,7 @@ export class AudioEngine {
   }
 
   public stopEngine(): void {
+    this.stopHorn();
     if (!this.engineRunning) return;
     try {
       this.engineOsc?.stop();
@@ -106,34 +108,58 @@ export class AudioEngine {
     this.engineRunning = false;
   }
 
-  /** 真实汽车双音喇叭 */
-  public playHorn(): void {
+  /** 按下持续鸣笛的双音蜗牛汽车喇叭（长按一直响，松开自然停止） */
+  public startHorn(): void {
     this.unlock();
-    if (!this.ctx || !this.sfxGain) return;
+    if (!this.ctx || !this.sfxGain || this.hornNodes) return;
     const now = this.ctx.currentTime;
-    const freqs = [392, 493.88]; // G4 + B4 双音蜗牛喇叭
-    freqs.forEach((f) => {
-      if (!this.ctx || !this.sfxGain) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
+    const freqs = [392, 493.88]; // G4 + B4 饱满双音喇叭
+    const g = this.ctx.createGain();
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 920;
+    filter.Q.value = 1.4;
+
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.18, now + 0.025);
+
+    filter.connect(g);
+    g.connect(this.sfxGain);
+
+    const oscs = freqs.map((f) => {
+      const osc = this.ctx!.createOscillator();
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(f, now);
-
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.frequency.value = 900;
-
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(0.14, now + 0.02);
-      g.gain.setValueAtTime(0.14, now + 0.16);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-
       osc.connect(filter);
-      filter.connect(g);
-      g.connect(this.sfxGain);
       osc.start(now);
-      osc.stop(now + 0.3);
+      return osc;
     });
+
+    this.hornNodes = { oscs, gain: g };
+  }
+
+  /** 松开喇叭自然淡出停鸣 */
+  public stopHorn(): void {
+    if (!this.hornNodes || !this.ctx) return;
+    const { oscs, gain } = this.hornNodes;
+    this.hornNodes = null;
+    const now = this.ctx.currentTime;
+    try {
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(Math.max(0.001, gain.gain.value), now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.07);
+      for (const osc of oscs) {
+        osc.stop(now + 0.09);
+      }
+    } catch {
+      // 忽略
+    }
+  }
+
+  /** 短鸣一声（供单次提示使用） */
+  public playHorn(): void {
+    this.startHorn();
+    window.setTimeout(() => this.stopHorn(), 220);
   }
 
   /** 顺风车来单提示音 */

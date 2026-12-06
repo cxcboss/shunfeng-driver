@@ -1,27 +1,28 @@
 import type { GearShift } from '../types';
 
 /**
- * 3D 拟真汽车驾驶输入控制器
+ * 3D 横屏拟真汽车输入控制器
  * 支持：
- * 1. 拟真可旋转大方向盘（手指绕圆搓动 OR 左右滑动直转，松手自动助力回正）
- * 2. 左右按钮转向模式（供偏好点按的玩家切换）
- * 3. 独立多点触控油门 / 刹车 / 鸣笛 / 弹射 / 门锁 / 档位 / 视角 / 雨刮
- * 4. 完整键盘快捷键：WASD/方向键、Space 鸣笛、Shift 弹射、L 开锁关锁、C 切视角、P/R/D 挂档、K 雨刮
+ * 1. 非线性高细腻手感手搓方向盘（绕圆搓动 + 水平滑动双兼容，松手速度自适应回正）
+ * 2. 长按一直响的真实喇叭（hornHeld，按住持续响、松开即停！）
+ * 3. 画布滑动 / Q·E 键左右转头看左右后视镜与两侧车窗（松手柔和回中）
+ * 4. 独立多点触控油门 / 刹车 / 弹射 / P·R·D 档位 / 开锁落锁 / 视角 / 雨刮
  */
 
 export interface InputSnapshot {
   /** 方向盘连续转向值 -1..+1（左负右正） */
   steerValue: number;
-  /** 是否正在手动控制方向盘（未操控时自动助力回正） */
-  isSteeringHeld: boolean;
-  /** 油门踏板 */
+  /** 是否按住油门 */
   gas: boolean;
-  /** 刹车踏板 */
+  /** 是否按住刹车 */
   brake: boolean;
-  /** 氮气弹射 */
+  /** 是否按住氮气弹射 */
   nitro: boolean;
-  /** 单次事件队列 */
-  hornPressed: boolean;
+  /** 是否正在长按喇叭（长按一直响！） */
+  hornHeld: boolean;
+  /** 司机头部左右瞄后视镜偏角 (-0.75..+0.75 rad) */
+  lookYawOffset: number;
+  /** 单次触发事件 */
   toggleLockPressed: boolean;
   toggleCameraPressed: boolean;
   toggleWipersPressed: boolean;
@@ -31,23 +32,29 @@ export interface InputSnapshot {
 export class InputController {
   private keys = new Set<string>();
 
-  // 方向盘触控追踪
+  // 方向盘触控
   private wheelEl: HTMLElement | null = null;
   private wheelPointerId: number | null = null;
   private wheelStartX = 0;
   private wheelLastAngle = 0;
-  private wheelSteerAccum = 0; // -1..+1
+  private wheelSteerAccum = 0;
   private wheelActive = false;
 
-  // 踏板 & 按钮状态
+  // 画布滑动看左右后视镜/侧窗
+  private lookPointerId: number | null = null;
+  private lookStartX = 0;
+  private lookYawTarget = 0;
+  private lookYawCurrent = 0;
+
+  // 持续按压状态
   private btnLeft = false;
   private btnRight = false;
   private btnGas = false;
   private btnBrake = false;
   private btnNitro = false;
+  private btnHorn = false;
 
-  // 一次性动作触发队列
-  private hornQueued = false;
+  // 单次动作队列
   private lockQueued = false;
   private cameraQueued = false;
   private wipersQueued = false;
@@ -55,20 +62,48 @@ export class InputController {
 
   private cleanupFns: Array<() => void> = [];
 
-  constructor() {
+  constructor(canvas?: HTMLCanvasElement) {
     this.bindKeyboard();
+    if (canvas) this.bindCanvasLook(canvas);
   }
 
-  /** 绑定左下角拟真旋转触控方向盘 */
+  /** 在画布空白处左右滑动可自由转头看左/右后视镜和两侧窗外车流 */
+  private bindCanvasLook(canvas: HTMLCanvasElement): void {
+    const onDown = (e: PointerEvent) => {
+      if (this.lookPointerId !== null) return;
+      this.lookPointerId = e.pointerId;
+      this.lookStartX = e.clientX;
+    };
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== this.lookPointerId) return;
+      const dx = e.clientX - this.lookStartX;
+      this.lookYawTarget = Math.max(-0.78, Math.min(0.78, -dx * 0.0045));
+    };
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId !== this.lookPointerId) return;
+      this.lookPointerId = null;
+      this.lookYawTarget = 0;
+    };
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointermove', onMove);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+    this.cleanupFns.push(() => {
+      canvas.removeEventListener('pointerdown', onDown);
+      canvas.removeEventListener('pointermove', onMove);
+      canvas.removeEventListener('pointerup', onUp);
+      canvas.removeEventListener('pointercancel', onUp);
+    });
+  }
+
+  /** 绑定左下角拟真旋转大方向盘 */
   public bindSteeringWheel(el: HTMLElement | null): void {
     if (!el) return;
     this.wheelEl = el;
 
-    const getPointerAngle = (e: PointerEvent): number => {
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      return Math.atan2(e.clientY - cy, e.clientX - cx);
+    const getAngle = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect();
+      return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));
     };
 
     const onDown = (e: PointerEvent) => {
@@ -78,7 +113,7 @@ export class InputController {
       this.wheelPointerId = e.pointerId;
       this.wheelActive = true;
       this.wheelStartX = e.clientX;
-      this.wheelLastAngle = getPointerAngle(e);
+      this.wheelLastAngle = getAngle(e);
       el.classList.add('is-grabbed');
       try {
         el.setPointerCapture(e.pointerId);
@@ -90,23 +125,21 @@ export class InputController {
     const onMove = (e: PointerEvent) => {
       if (e.pointerId !== this.wheelPointerId) return;
       e.preventDefault();
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const dist = Math.hypot(e.clientX - cx, e.clientY - cy);
 
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const distFromCenter = Math.hypot(e.clientX - cx, e.clientY - cy);
-
-      // 外圈支持真实手搓打圈，靠近中心则无缝衔接水平直滑，怎么搓都顺手！
-      if (distFromCenter > rect.width * 0.24) {
-        const ang = getPointerAngle(e);
+      if (dist > r.width * 0.24) {
+        const ang = getAngle(e);
         let dAng = ang - this.wheelLastAngle;
         if (dAng > Math.PI) dAng -= Math.PI * 2;
         if (dAng < -Math.PI) dAng += Math.PI * 2;
         this.wheelLastAngle = ang;
-        this.wheelSteerAccum = Math.max(-1, Math.min(1, this.wheelSteerAccum + dAng / 1.45));
+        this.wheelSteerAccum = Math.max(-1, Math.min(1, this.wheelSteerAccum + dAng / 1.55));
       } else {
         const dx = e.clientX - this.wheelStartX;
-        this.wheelSteerAccum = Math.max(-1, Math.min(1, dx / (rect.width * 0.55)));
+        this.wheelSteerAccum = Math.max(-1, Math.min(1, dx / (r.width * 0.56)));
       }
     };
 
@@ -121,7 +154,6 @@ export class InputController {
     el.addEventListener('pointermove', onMove);
     el.addEventListener('pointerup', onUp);
     el.addEventListener('pointercancel', onUp);
-
     this.cleanupFns.push(() => {
       el.removeEventListener('pointerdown', onDown);
       el.removeEventListener('pointermove', onMove);
@@ -130,10 +162,10 @@ export class InputController {
     });
   }
 
-  /** 绑定持续按住的踏板或按键 */
+  /** 绑定持续按住控件（油门 / 刹车 / 弹射 / 长按喇叭 / 左右转向按钮） */
   public bindHoldButton(
     el: HTMLElement | null,
-    action: 'left' | 'right' | 'gas' | 'brake' | 'nitro'
+    action: 'left' | 'right' | 'gas' | 'brake' | 'nitro' | 'horn'
   ): void {
     if (!el) return;
 
@@ -146,19 +178,18 @@ export class InputController {
         // 忽略
       }
       el.classList.add('is-pressed');
-      this.setHoldState(action, true);
+      this.setHold(action, true);
     };
 
     const onUp = (e: PointerEvent) => {
       e.preventDefault();
       el.classList.remove('is-pressed');
-      this.setHoldState(action, false);
+      this.setHold(action, false);
     };
 
     el.addEventListener('pointerdown', onDown);
     el.addEventListener('pointerup', onUp);
     el.addEventListener('pointercancel', onUp);
-
     this.cleanupFns.push(() => {
       el.removeEventListener('pointerdown', onDown);
       el.removeEventListener('pointerup', onUp);
@@ -166,17 +197,13 @@ export class InputController {
     });
   }
 
-  /** 绑定瞬时点击按钮（鸣笛 / 开锁关锁 / 切视角 / 雨刮） */
-  public bindTapButton(
-    el: HTMLElement | null,
-    action: 'horn' | 'lock' | 'camera' | 'wipers'
-  ): void {
+  /** 绑定瞬时点击按钮（开锁关锁 / 切视角 / 雨刮） */
+  public bindTapButton(el: HTMLElement | null, action: 'lock' | 'camera' | 'wipers'): void {
     if (!el) return;
     const onClick = (e: Event) => {
       e.preventDefault();
       e.stopPropagation();
-      if (action === 'horn') this.hornQueued = true;
-      else if (action === 'lock') this.lockQueued = true;
+      if (action === 'lock') this.lockQueued = true;
       else if (action === 'camera') this.cameraQueued = true;
       else if (action === 'wipers') this.wipersQueued = true;
     };
@@ -184,17 +211,17 @@ export class InputController {
     this.cleanupFns.push(() => el.removeEventListener('click', onClick));
   }
 
-  /** 主动请求切换档位（来自中控 P/R/D 按钮） */
   public requestGear(gear: GearShift): void {
     this.gearQueued = gear;
   }
 
-  private setHoldState(action: 'left' | 'right' | 'gas' | 'brake' | 'nitro', active: boolean): void {
+  private setHold(action: 'left' | 'right' | 'gas' | 'brake' | 'nitro' | 'horn', active: boolean): void {
     if (action === 'left') this.btnLeft = active;
     else if (action === 'right') this.btnRight = active;
     else if (action === 'gas') this.btnGas = active;
     else if (action === 'brake') this.btnBrake = active;
     else if (action === 'nitro') this.btnNitro = active;
+    else if (action === 'horn') this.btnHorn = active;
   }
 
   private bindKeyboard(): void {
@@ -205,8 +232,7 @@ export class InputController {
         e.preventDefault();
       }
       if (!this.keys.has(code) && inDriving) {
-        if (code === 'Space') this.hornQueued = true;
-        if (code === 'KeyL' || code === 'KeyE') this.lockQueued = true;
+        if (code === 'KeyL') this.lockQueued = true;
         if (code === 'KeyC' || code === 'KeyV') this.cameraQueued = true;
         if (code === 'KeyK') this.wipersQueued = true;
         if (code === 'KeyP' || code === 'Digit1') this.gearQueued = 'P';
@@ -216,16 +242,12 @@ export class InputController {
       this.keys.add(code);
     };
 
-    const onKeyUp = (e: KeyboardEvent) => {
-      this.keys.delete(e.code);
-    };
-
+    const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
     const onBlur = () => this.resetAll();
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
-
     this.cleanupFns.push(() => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -233,39 +255,44 @@ export class InputController {
     });
   }
 
-  /** 读取一帧输入快照（含自动助力回正） */
   public sample(dt: number): InputSnapshot {
     let keySteer = 0;
     if (this.btnLeft || this.keys.has('ArrowLeft') || this.keys.has('KeyA')) keySteer -= 1;
     if (this.btnRight || this.keys.has('ArrowRight') || this.keys.has('KeyD')) keySteer += 1;
 
-    let isSteeringHeld = this.wheelActive || keySteer !== 0;
     if (keySteer !== 0) {
-      this.wheelSteerAccum += (keySteer - this.wheelSteerAccum) * Math.min(1, dt * 8.5);
+      this.wheelSteerAccum += (keySteer - this.wheelSteerAccum) * Math.min(1, dt * 7.8);
     } else if (!this.wheelActive) {
-      // 松手后真实助力转向自动回正
-      this.wheelSteerAccum *= Math.exp(-9.5 * dt);
+      // 柔和助力回正
+      this.wheelSteerAccum *= Math.exp(-8.5 * dt);
       if (Math.abs(this.wheelSteerAccum) < 0.004) this.wheelSteerAccum = 0;
     }
 
-    const gas = this.btnGas || this.keys.has('ArrowUp') || this.keys.has('KeyW');
-    const brake = this.btnBrake || this.keys.has('ArrowDown') || this.keys.has('KeyS');
-    const nitro = this.btnNitro || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    // Q / E 快捷键可左右转头瞄后视镜与侧窗！
+    let keyLook = 0;
+    if (this.keys.has('KeyQ')) keyLook += 0.65;
+    if (this.keys.has('KeyE')) keyLook -= 0.65;
+    const desiredLook = this.lookPointerId !== null ? this.lookYawTarget : keyLook;
+    this.lookYawCurrent += (desiredLook - this.lookYawCurrent) * Math.min(1, dt * 11);
+
+    // 非线性柔和手感曲线（微调精准，大打方向过路口顺畅）
+    const sign = Math.sign(this.wheelSteerAccum);
+    const mag = Math.abs(this.wheelSteerAccum);
+    const smoothSteer = sign * (0.45 * mag + 0.55 * mag * mag);
 
     const snap: InputSnapshot = {
-      steerValue: this.wheelSteerAccum,
-      isSteeringHeld,
-      gas,
-      brake,
-      nitro,
-      hornPressed: this.hornQueued,
+      steerValue: smoothSteer,
+      gas: this.btnGas || this.keys.has('ArrowUp') || this.keys.has('KeyW'),
+      brake: this.btnBrake || this.keys.has('ArrowDown') || this.keys.has('KeyS'),
+      nitro: this.btnNitro || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+      hornHeld: this.btnHorn || this.keys.has('Space'),
+      lookYawOffset: this.lookYawCurrent,
       toggleLockPressed: this.lockQueued,
       toggleCameraPressed: this.cameraQueued,
       toggleWipersPressed: this.wipersQueued,
       requestedGear: this.gearQueued,
     };
 
-    this.hornQueued = false;
     this.lockQueued = false;
     this.cameraQueued = false;
     this.wipersQueued = false;
@@ -278,12 +305,15 @@ export class InputController {
     this.wheelPointerId = null;
     this.wheelActive = false;
     this.wheelSteerAccum = 0;
+    this.lookPointerId = null;
+    this.lookYawTarget = 0;
+    this.lookYawCurrent = 0;
     this.btnLeft = false;
     this.btnRight = false;
     this.btnGas = false;
     this.btnBrake = false;
     this.btnNitro = false;
-    this.hornQueued = false;
+    this.btnHorn = false;
     this.lockQueued = false;
     this.cameraQueued = false;
     this.wipersQueued = false;

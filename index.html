@@ -6,376 +6,249 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#0b1120" />
+    <meta name="theme-color" content="#060911" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>顺风老司机 3D · 第一人称都市顺风车模拟手游</title>
+    <title>顺风老司机 3D · 开放都市模拟驾驶</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f172a'/><text x='50' y='68' text-anchor='middle' font-size='58'>🚕</text></svg>"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23090d16'/><text x='50' y='68' text-anchor='middle' font-size='56'>🚕</text></svg>"
     />
   </head>
   <body>
-    <div id="app" class="phone-shell">
-      <!-- 全局顶部浮动消息气泡 -->
+    <div id="app" class="game-viewport">
+      <!-- 全屏 3D WebGL 实景画布（开屏展车、大厅车库与实时驾驶一镜到底！） -->
+      <canvas id="game-canvas" class="game-canvas"></canvas>
+      <div id="drive-screen-flash" class="drive-screen-flash"></div>
+
+      <!-- 极简游戏单行提示浮标 -->
       <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-      <!-- ==================== 欢迎开屏页 ==================== -->
-      <section id="screen-splash" class="screen screen-splash is-active">
-        <div class="splash-bg-glow"></div>
-        <div class="splash-content">
-          <div class="splash-badge">CITY RIDE 3D · 第一人称沉浸驾驶舱</div>
-          <div class="splash-logo-car">🚕</div>
-          <h1 class="splash-title">顺风老司机 3D</h1>
-          <p class="splash-subtitle">
-            真 3D 车内/车外双视角 · 手搓方向盘 · 挂档解锁开门接乘客<br />
-            从五菱宏光一路逆袭到霓虹超跑车神！
-          </p>
+      <!-- 竖屏打开时的轻量横屏建议角标（不阻断游玩） -->
+      <div class="rotate-tip">📱 横屏游玩体验完整三后视镜视野</div>
 
-          <div class="splash-features">
-            <div class="feat-pill">🎥 车内/车外 3D 视角</div>
-            <div class="feat-pill">🛞 方向盘+P/R/D挂档</div>
-            <div class="feat-pill">🔓 解锁车门放客上下车</div>
-            <div class="feat-pill">🎭 抢单博弈+25+奇遇</div>
+      <!-- ==================== 1. 极简 3D 实景主标题层 ==================== -->
+      <section id="screen-splash" class="overlay-layer screen-splash is-active">
+        <div class="splash-bottom-bar">
+          <div class="brand-lockup">
+            <div class="brand-sub">OPEN CITY 3D SIMULATOR</div>
+            <h1 class="brand-title">顺风老司机</h1>
           </div>
-
-          <button id="btn-start-game" class="btn-primary btn-xl pulse-glow">
-            🚀 上车点火接单
-          </button>
-          <p class="splash-hint">手机竖屏拟真手搓方向盘 · 电脑支持 WASD / C切视角 / L锁门 / P·R·D挂档</p>
+          <button id="btn-start-game" class="game-btn-primary">开始出车 ▶</button>
         </div>
       </section>
 
-      <!-- ==================== 网约车接单大厅 & 经营主界面 ==================== -->
-      <section id="screen-lobby" class="screen screen-lobby">
-        <!-- 顶部司机核心状态栏 -->
-        <header class="lobby-header">
-          <div class="header-row-top">
-            <div class="driver-title-wrap">
-              <span id="ui-rank-badge" class="rank-badge">🌱</span>
-              <div>
-                <div id="ui-rank-title" class="rank-title">实习顺风新手</div>
-                <div class="period-meta">
-                  <span id="ui-day-label">第 1 天</span> ·
-                  <span id="ui-period-pill" class="period-pill">早高峰 1.3x</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="header-actions">
-              <button id="btn-mute-toggle" class="icon-btn" title="音效开关">🔊</button>
-              <div class="money-pill">
-                <span class="money-symbol">¥</span>
-                <span id="ui-money">450</span>
-              </div>
-            </div>
+      <!-- ==================== 2. 3D 展厅悬浮游戏大厅（左侧看 3D 实景车，右侧极简操作栏） ==================== -->
+      <section id="screen-lobby" class="overlay-layer screen-lobby">
+        <!-- 顶部极简游戏状态与导航条 -->
+        <header class="game-topbar">
+          <div class="topbar-left">
+            <span class="topbar-logo">顺风老司机 <em>3D</em></span>
+            <nav class="game-tabs" role="tablist">
+              <button class="gtab is-active" data-tab="dispatch">接单</button>
+              <button class="gtab" data-tab="garage">车库</button>
+              <button class="gtab" data-tab="gear">装备</button>
+              <button class="gtab" data-tab="profile">生涯</button>
+            </nav>
           </div>
 
-          <div class="header-stats-strip">
-            <div class="stat-chip">
-              <span class="stat-k">口碑评分</span>
-              <strong id="ui-rating" class="stat-v text-gold">⭐ 4.20</strong>
-            </div>
-            <div class="stat-chip" id="stat-license-chip">
-              <span class="stat-k">驾照剩余</span>
-              <strong id="ui-license" class="stat-v text-cyan">12 / 12 分</strong>
-            </div>
-            <div class="stat-chip">
-              <span class="stat-k">当前座驾</span>
-              <strong id="ui-car-mini" class="stat-v">五菱宏光</strong>
-            </div>
+          <div class="topbar-right">
+            <button id="btn-skip-period" class="hud-chip chip-period" title="切换昼夜时段">早高峰 1.3x</button>
+            <div class="hud-chip chip-stat">⭐ <strong id="ui-rating">4.20</strong></div>
+            <div class="hud-chip chip-stat" id="chip-license">🪪 <strong id="ui-license">12</strong></div>
+            <div class="hud-chip chip-money">¥ <strong id="ui-money">450</strong></div>
+            <button id="btn-mute-toggle" class="hud-icon-btn" title="音效">🔊</button>
           </div>
         </header>
 
-        <!-- 网红带货热度 / 驾照警告条 -->
-        <div id="ui-banner-slot" class="banner-slot"></div>
+        <!-- 左下角当前 3D 展示爱车极简铭牌 + 快速修车 -->
+        <div class="showroom-car-badge">
+          <div id="ui-car-title" class="sc-name">五菱顺风宏光</div>
+          <div class="sc-meta">
+            <span id="ui-rank-title">实习新手</span> ·
+            车况 <strong id="ui-durability-text">110/110</strong>
+            <button id="btn-quick-repair" class="sc-repair hidden">🔧 修车</button>
+          </div>
+          <div id="ui-banner-slot" class="sc-banner"></div>
+        </div>
 
-        <!-- 主内容滚动视图 -->
-        <main class="lobby-main">
-          <!-- Tab 1: 实时抢单大厅 -->
-          <div id="tab-dispatch" class="tab-panel is-active">
-            <!-- 当前车辆耐久 + 快速修车 + 时段路况 -->
-            <div class="status-card">
-              <div class="status-card-row">
-                <div>
-                  <div class="status-card-title">
-                    <span id="ui-period-name">早高峰</span>
-                    <span id="ui-congestion-badge" class="mini-badge">高峰缓行</span>
-                  </div>
-                  <p id="ui-period-tip" class="status-card-sub">通勤车流密集，溢价丰厚！</p>
-                </div>
-                <button id="btn-skip-period" class="btn-ghost-sm" title="休息切换到下个时段">
-                  🕒 换时段
-                </button>
-              </div>
-              <div class="durability-bar-row">
-                <span class="dur-label">车况耐久 <strong id="ui-durability-text">110/110</strong></span>
-                <div class="progress-track">
-                  <div id="ui-durability-fill" class="progress-fill" style="width: 100%"></div>
-                </div>
-                <button id="btn-quick-repair" class="btn-repair hidden">🔧 修车</button>
-              </div>
+        <!-- 右侧半透明悬浮游戏抽屉（干净克制，绝不铺满屏幕挡住 3D 爱车！） -->
+        <aside class="lobby-drawer">
+          <!-- Tab 1: 实时抢单 -->
+          <div id="tab-dispatch" class="drawer-panel is-active">
+            <div class="drawer-head">
+              <span class="drawer-title">实时派单</span>
+              <button id="btn-refresh-orders" class="mini-action-btn">刷新</button>
             </div>
-
-            <!-- 区域地图筛选条 -->
-            <div class="section-head">
-              <h2>📡 实时顺风车抢单池</h2>
-              <button id="btn-refresh-orders" class="btn-ghost-sm">🔄 刷新雷达</button>
-            </div>
-            <div id="ui-zone-strip" class="zone-strip"></div>
-
-            <!-- 实时订单卡片列表 -->
-            <div id="ui-order-list" class="order-list"></div>
+            <div id="ui-zone-strip" class="zone-pills"></div>
+            <div id="ui-order-list" class="game-list"></div>
           </div>
 
-          <!-- Tab 2: 车库与深度改装 -->
-          <div id="tab-garage" class="tab-panel">
-            <div class="section-head">
-              <h2>🔧 当前座驾深度改装</h2>
-              <span id="ui-garage-car-name" class="section-sub">五菱顺风宏光</span>
+          <!-- Tab 2: 车库 & 改装 -->
+          <div id="tab-garage" class="drawer-panel">
+            <div class="drawer-head">
+              <span class="drawer-title">改装升级</span>
+              <span id="ui-garage-car-name" class="drawer-sub">五菱宏光</span>
             </div>
-            <div id="ui-upgrade-list" class="upgrade-list"></div>
-
-            <div class="section-head mt-16">
-              <h2>🏎️ 都市车行 · 购置新车</h2>
-              <span class="section-sub">档次越高抢豪单越稳</span>
+            <div id="ui-upgrade-list" class="game-list"></div>
+            <div class="drawer-head mt-12">
+              <span class="drawer-title">购置座驾</span>
             </div>
-            <div id="ui-car-shop-list" class="car-shop-list"></div>
+            <div id="ui-car-shop-list" class="game-list"></div>
           </div>
 
-          <!-- Tab 3: 网约车神级装备 -->
-          <div id="tab-gear" class="tab-panel">
-            <div class="section-head">
-              <h2>🎒 老司机实战装备</h2>
-              <span class="section-sub">一次购买永久生效</span>
+          <!-- Tab 3: 装备 -->
+          <div id="tab-gear" class="drawer-panel">
+            <div class="drawer-head">
+              <span class="drawer-title">车载装备</span>
             </div>
-            <div id="ui-gear-list" class="gear-list"></div>
+            <div id="ui-gear-list" class="game-list"></div>
           </div>
 
-          <!-- Tab 4: 口碑墙、成就与设置 -->
-          <div id="tab-profile" class="tab-panel">
-            <div class="section-head">
-              <h2>📊 司机生涯数据</h2>
-              <span id="ui-profile-rank" class="section-sub">实习顺风新手</span>
+          <!-- Tab 4: 生涯与设置 -->
+          <div id="tab-profile" class="drawer-panel">
+            <div class="drawer-head">
+              <span class="drawer-title">生涯数据</span>
+              <span id="ui-profile-rank" class="drawer-sub">实习新手</span>
             </div>
-            <div id="ui-career-grid" class="career-grid"></div>
-
-            <div class="section-head mt-16">
-              <h2>🏆 成就勋章</h2>
-            </div>
-            <div id="ui-achievement-grid" class="achievement-grid"></div>
-
-            <div class="section-head mt-16">
-              <h2>💬 乘客口碑评价墙</h2>
-            </div>
-            <div id="ui-review-list" class="review-list"></div>
-
-            <div class="section-head mt-16">
-              <h2>⚙️ 操控与偏好设置</h2>
-            </div>
-            <div class="settings-card">
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">驾驶转向方式</div>
-                  <div class="setting-desc">拟真手搓大方向盘，或切换为左右按钮转向</div>
-                </div>
-                <button id="btn-toggle-control" class="btn-secondary-sm">🛞 拟真方向盘</button>
+            <div id="ui-career-grid" class="stat-grid-2"></div>
+            <div class="drawer-head mt-12"><span class="drawer-title">操控设置</span></div>
+            <div class="settings-list">
+              <div class="set-row">
+                <span>转向方式</span>
+                <button id="btn-toggle-control" class="mini-action-btn">方向盘</button>
               </div>
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">默认 3D 驾驶视角</div>
-                  <div class="setting-desc">第一人称车内驾驶舱，或第三人称车外追尾</div>
-                </div>
-                <button id="btn-toggle-camera-pref" class="btn-secondary-sm">🚘 第一人称车内</button>
+              <div class="set-row">
+                <span>默认视角</span>
+                <button id="btn-toggle-camera-pref" class="mini-action-btn">车内</button>
               </div>
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">减弱碰撞屏幕震动</div>
-                  <div class="setting-desc">适合易晕屏玩家的无障碍舒适模式</div>
-                </div>
-                <button id="btn-toggle-shake" class="btn-secondary-sm">关闭</button>
+              <div class="set-row">
+                <span>减弱震动</span>
+                <button id="btn-toggle-shake" class="mini-action-btn">关</button>
               </div>
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">重置职业生涯存档</div>
-                  <div class="setting-desc">清空当前所有资产与进度重新开局</div>
-                </div>
-                <button id="btn-reset-save" class="btn-danger-sm">重置存档</button>
+              <div class="set-row">
+                <span>重置存档</span>
+                <button id="btn-reset-save" class="mini-action-btn is-danger">清空</button>
               </div>
             </div>
+            <div class="drawer-head mt-12"><span class="drawer-title">最近评价</span></div>
+            <div id="ui-review-list" class="game-list"></div>
           </div>
-        </main>
-
-        <!-- 底部原生质感导航栏 -->
-        <nav class="bottom-nav">
-          <button class="nav-btn is-active" data-tab="dispatch">
-            <span class="nav-ico">📡</span>
-            <span class="nav-txt">抢单</span>
-          </button>
-          <button class="nav-btn" data-tab="garage">
-            <span class="nav-ico">🔧</span>
-            <span class="nav-txt">改装买车</span>
-          </button>
-          <button class="nav-btn" data-tab="gear">
-            <span class="nav-ico">🎒</span>
-            <span class="nav-txt">装备</span>
-          </button>
-          <button class="nav-btn" data-tab="profile">
-            <span class="nav-ico">⭐</span>
-            <span class="nav-txt">口碑</span>
-          </button>
-        </nav>
+        </aside>
       </section>
 
-      <!-- ==================== 3D 竖屏实时驾驶场景 ==================== -->
-      <section id="screen-driving" class="screen screen-driving">
-        <canvas id="game-canvas" class="game-canvas"></canvas>
-        <!-- 违章抓拍闪光 / 撞击红闪覆层 -->
-        <div id="drive-screen-flash" class="drive-screen-flash"></div>
-
-        <!-- 顶部悬浮驾驶导航 HUD -->
-        <div class="drive-hud-top">
-          <div class="hud-nav-bar">
-            <div class="hud-target-wrap">
-              <span id="hud-passenger-avatar" class="hud-avatar">💼</span>
-              <div class="hud-target-text">
-                <div id="hud-target-label" class="hud-target-title">前往接驾：星耀金融塔</div>
-                <div class="hud-sub-meta">
-                  <span id="hud-zone-weather">🏙️ CBD · ☀️晴朗</span>
-                  <span id="hud-carpool-badge" class="carpool-pill hidden">🤝 拼单中</span>
-                </div>
-              </div>
-            </div>
-            <div class="hud-right-tools">
-              <div id="hud-timer" class="hud-timer">38s</div>
-              <button id="btn-camera-switch" class="hud-cam-btn" title="切换第一/第三人称视角 (C)">🎥 车内</button>
-              <button id="btn-drive-pause" class="hud-pause-btn" title="暂停">⏸</button>
-            </div>
-          </div>
-
-          <div class="hud-progress-row">
-            <span id="hud-dist-rem" class="hud-dist-txt">距目标 220m</span>
-            <div class="hud-progress-track">
-              <div id="hud-progress-fill" class="hud-progress-fill" style="width: 10%"></div>
-            </div>
-            <span id="hud-fines-live" class="hud-fine-txt">零违章 ✨</span>
-          </div>
-
-          <div class="hud-meters-row">
-            <div class="mini-meter">
-              <span>😊 满意</span>
-              <div class="mini-track"><div id="hud-comfort-fill" class="mini-fill fill-green"></div></div>
-            </div>
-            <div class="mini-meter">
-              <span>🛡️ 车况</span>
-              <div class="mini-track"><div id="hud-durability-fill" class="mini-fill fill-cyan"></div></div>
-            </div>
-          </div>
-
-          <!-- 动态路况警示胶囊（红绿灯 / 电子狗 / 静音区） -->
-          <div id="hud-alerts-row" class="hud-alerts-row"></div>
-          <!-- 乘客停靠/开锁上下车核心引导胶囊 -->
-          <div id="hud-boarding-banner" class="boarding-banner hidden"></div>
-        </div>
-
-        <!-- 左侧悬浮电子速度表 & 限速标志 -->
-        <div class="hud-speed-cluster">
-          <div id="hud-speed-limit" class="speed-limit-sign">70</div>
-          <div id="hud-speed-box" class="speed-readout">
-            <strong id="hud-speed-val">30</strong>
-            <span id="hud-gear-mini">D · km/h</span>
+      <!-- ==================== 3. 极简硬核横屏 3D 驾驶 HUD ==================== -->
+      <section id="screen-driving" class="overlay-layer screen-driving">
+        <!-- 左上角：实时旋转 GPS 小地图雷达 + 限速标 -->
+        <div class="hud-minimap-wrap">
+          <canvas id="hud-minimap" class="hud-minimap" width="144" height="144"></canvas>
+          <div class="minimap-footer">
+            <span id="hud-speed-limit" class="limit-circle">65</span>
+            <span id="hud-zone-weather" class="minimap-zone">星耀CBD</span>
           </div>
         </div>
 
-        <!-- 底部拟真汽车中控台 + 方向盘 + 金属刹车油门踏板 -->
-        <div id="drive-controls" class="drive-controls-3d mode-wheel">
-          <!-- 中控实体功能条：P/R/D 档位 + 车门开锁/关锁 + 雨刮 + 喇叭 + 氮气 -->
-          <div class="cockpit-console-bar">
-            <div class="gear-selector" role="group" aria-label="档位切换">
-              <button class="gear-btn" data-gear="P">P</button>
-              <button class="gear-btn" data-gear="R">R</button>
-              <button class="gear-btn is-active" data-gear="D">D</button>
+        <!-- 顶部正中：清晰直观的转向导航标牌 + 倒计时 -->
+        <div class="hud-nav-center">
+          <div class="nav-main-box">
+            <div id="hud-nav-arrow" class="nav-arrow">⬆</div>
+            <div class="nav-info">
+              <div id="hud-nav-text" class="nav-instruction">沿蓝线直行 180m</div>
+              <div id="hud-target-label" class="nav-sub">接 张哥 · 星耀金融塔</div>
             </div>
+            <div id="hud-timer" class="nav-timer">42s</div>
+          </div>
+          <!-- 仅靠近红绿灯或需停靠解锁时弹出的极简行动胶囊 -->
+          <div class="nav-status-row">
+            <div id="hud-light-pill" class="light-pill hidden"></div>
+            <div id="hud-boarding-banner" class="boarding-pill hidden"></div>
+          </div>
+        </div>
 
-            <button id="ctrl-door-lock" class="console-btn console-lock is-locked">
-              <span id="ctrl-lock-ico">🔒</span>
-              <span id="ctrl-lock-txt">已锁门</span>
-            </button>
+        <!-- 右上角：极简图标工具 + 极细车况/满意双条 -->
+        <div class="hud-topright">
+          <div class="hud-tool-btns">
+            <button id="btn-camera-switch" class="hud-mini-btn" title="切换车内/车外视角 (C)">🎥 车内</button>
+            <button id="ctrl-wipers" class="hud-mini-btn" title="雨刮 (K)">🌧️</button>
+            <button id="btn-drive-pause" class="hud-mini-btn" title="暂停">⏸</button>
+          </div>
+          <div class="hud-thin-bars">
+            <div class="thin-bar"><span class="tb-ico">😊</span><div class="tb-track"><div id="hud-comfort-fill" class="tb-fill fill-g"></div></div></div>
+            <div class="thin-bar"><span class="tb-ico">🛡️</span><div class="tb-track"><div id="hud-durability-fill" class="tb-fill fill-c"></div></div></div>
+          </div>
+          <div id="hud-fines-live" class="hud-fine-chip hidden"></div>
+        </div>
 
-            <button id="ctrl-wipers" class="console-btn" title="雨刮开关 (K)">
-              <span>🌧️</span>
-              <span>雨刮</span>
-            </button>
-
-            <button id="ctrl-horn" class="console-btn console-horn" title="鸣笛喇叭 (Space)">
-              <span>📯</span>
-              <span>喇叭</span>
-            </button>
-
-            <button id="ctrl-nitro" class="console-btn console-nitro" title="涡轮弹射 (Shift)">
-              <span>🔥</span>
-              <span id="hud-nitro-txt">60%</span>
-            </button>
+        <!-- 左下角：拟真可手搓大方向盘（或左右按钮） -->
+        <div id="drive-controls" class="hud-bottom-controls mode-wheel">
+          <div class="ctrl-left-zone">
+            <div id="ctrl-wheel" class="wheel-pad" aria-label="方向盘">
+              <svg id="ctrl-wheel-svg" class="wheel-svg" viewBox="0 0 140 140">
+                <defs>
+                  <linearGradient id="rimG" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#334155" />
+                    <stop offset="50%" stop-color="#0b1120" />
+                    <stop offset="100%" stop-color="#1e293b" />
+                  </linearGradient>
+                  <linearGradient id="spkG" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#cbd5e1" />
+                    <stop offset="100%" stop-color="#475569" />
+                  </linearGradient>
+                </defs>
+                <circle cx="70" cy="70" r="56" fill="none" stroke="url(#rimG)" stroke-width="15" />
+                <circle cx="70" cy="70" r="56" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.5" />
+                <rect x="65" y="6" width="10" height="16" rx="3" fill="#f43f5e" />
+                <path d="M22 72 L54 67 L54 80 L24 82 Z" fill="url(#spkG)" />
+                <path d="M118 72 L86 67 L86 80 L116 82 Z" fill="url(#spkG)" />
+                <path d="M62 84 L78 84 L75 122 L65 122 Z" fill="url(#spkG)" />
+                <circle cx="70" cy="72" r="19" fill="#0f172a" stroke="#64748b" stroke-width="2" />
+                <circle cx="70" cy="72" r="8" fill="#facc15" />
+              </svg>
+            </div>
+            <div class="steer-btn-group">
+              <button id="ctrl-left" class="steer-key">◀</button>
+              <button id="ctrl-right" class="steer-key">▶</button>
+            </div>
+            <!-- 左下辅助小按钮：长按一直响喇叭 + 车门开锁/落锁 -->
+            <div class="left-aux-stack">
+              <button id="ctrl-horn" class="round-aux aux-horn" title="按住一直响 (Space)">📯</button>
+              <button id="ctrl-door-lock" class="round-aux aux-lock is-locked" title="车门开锁/落锁 (L)">
+                <span id="ctrl-lock-ico">🔒</span>
+                <small id="ctrl-lock-txt">锁门</small>
+              </button>
+            </div>
           </div>
 
-          <!-- 底层主操：左下拟真大方向盘(或左右按钮) + 右下金属宽刹车/长油门双踏板 -->
-          <div class="cockpit-primary-row">
-            <!-- 方向盘操控区 -->
-            <div class="steering-zone">
-              <div id="ctrl-wheel" class="steering-wheel-pad" aria-label="方向盘">
-                <svg id="ctrl-wheel-svg" class="steering-wheel-svg" viewBox="0 0 140 140">
-                  <defs>
-                    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
-                      <stop offset="0%" stop-color="#334155" />
-                      <stop offset="50%" stop-color="#0f172a" />
-                      <stop offset="100%" stop-color="#1e293b" />
-                    </linearGradient>
-                    <linearGradient id="spokeGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="#94a3b8" />
-                      <stop offset="100%" stop-color="#334155" />
-                    </linearGradient>
-                  </defs>
-                  <!-- 外圈真皮方向盘环 -->
-                  <circle cx="70" cy="70" r="56" fill="none" stroke="url(#rimGrad)" stroke-width="15" />
-                  <circle cx="70" cy="70" r="56" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5" />
-                  <!-- 12点钟方向运动红标 -->
-                  <rect x="65" y="6" width="10" height="16" rx="3" fill="#f43f5e" />
-                  <!-- 金属三辐条 -->
-                  <path d="M22 72 L54 67 L54 80 L24 82 Z" fill="url(#spokeGrad)" />
-                  <path d="M118 72 L86 67 L86 80 L116 82 Z" fill="url(#spokeGrad)" />
-                  <path d="M62 84 L78 84 L75 122 L65 122 Z" fill="url(#spokeGrad)" />
-                  <!-- 中心气囊盖与金标 -->
-                  <circle cx="70" cy="72" r="20" fill="#0f172a" stroke="#475569" stroke-width="2.5" />
-                  <circle cx="70" cy="72" r="9" fill="#facc15" />
-                  <text x="70" y="75" text-anchor="middle" font-size="9" font-weight="900" fill="#0f172a">🚕</text>
-                </svg>
+          <!-- 右下角：数字时速 + 竖排 P/R/D 档位 + 氮气 + 真实刹车/油门金属踏板 -->
+          <div class="ctrl-right-zone">
+            <div class="speed-gear-col">
+              <div id="hud-speed-box" class="digital-speed">
+                <strong id="hud-speed-val">0</strong>
+                <span>KM/H</span>
               </div>
-
-              <!-- 按钮模式备选左右大按钮 -->
-              <div class="steer-btn-group">
-                <button id="ctrl-left" class="pedal-btn pedal-steer">◀</button>
-                <button id="ctrl-right" class="pedal-btn pedal-steer">▶</button>
+              <div class="gear-rail" role="group" aria-label="换挡">
+                <button class="gear-btn" data-gear="P">P</button>
+                <button class="gear-btn" data-gear="R">R</button>
+                <button class="gear-btn is-active" data-gear="D">D</button>
               </div>
+              <button id="ctrl-nitro" class="nitro-mini" title="弹射 (Shift)">🔥 <span id="hud-nitro-txt">60%</span></button>
             </div>
 
-            <!-- 右下真实汽车双踏板（宽刹车 + 长油门） -->
-            <div class="pedals-zone">
+            <div class="pedals-pair">
               <button id="ctrl-brake" class="car-pedal pedal-brake-3d">
                 <div class="pedal-ribs"></div>
-                <span class="pedal-title">刹车</span>
-                <span class="pedal-sub">BRAKE</span>
+                <span>刹车</span>
               </button>
               <button id="ctrl-gas" class="car-pedal pedal-gas-3d">
                 <div class="pedal-ribs"></div>
-                <span class="pedal-title">油门</span>
-                <span class="pedal-sub">GAS</span>
+                <span>油门</span>
               </button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ==================== 通用模态弹窗层 ==================== -->
+      <!-- 通用游戏模态框（奇遇抉择 / 拼单 / 结算小票 / 交规考场） -->
       <div id="modal-backdrop" class="modal-backdrop hidden">
         <div id="modal-card" class="modal-card"></div>
       </div>

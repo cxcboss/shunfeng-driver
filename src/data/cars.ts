@@ -17,7 +17,7 @@ export const CARS: CarDefinition[] = [
     comfort: 58,
     grabBonus: 0,
     fuelCostFactor: 0.75,
-    bodyColor: '#cbd5e1',
+    bodyColor: '#d87839',
     accentColor: '#ef4444',
     styleTag: 'van',
     perkText: '维修与油耗极省，最适合新手稳步攒第一桶金。',

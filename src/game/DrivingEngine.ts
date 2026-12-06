@@ -22,6 +22,7 @@ import type {
   WeatherType,
 } from '../types';
 import { cityRoadNetwork, type RoadSegment } from './CityRoadNetwork';
+import { fitsRoad, overlaps, playerSize, trafficSize } from './DrivingGeometry';
 import { InputController } from './InputController';
 import {
   DrivingRenderer3D,
@@ -49,7 +50,20 @@ interface ActiveNpc extends RenderNpcCar {
   currentSpeedMs: number;
   hitCooldown: number;
   nearMissed: boolean;
+  turn?: { edge:RoadSegment; forward:boolean; start:{x:number;y:number;z:number}; control:{x:number;y:number;z:number};
+    end:{x:number;y:number;z:number}; t:number; length:number };
 }
+
+function lanePose(seg:RoadSegment,forward:boolean,progress:number,lane:number) {
+  const samples=seg.points.length-1;
+  const u=Math.min(samples-0.000001,Math.max(0,(forward?progress:1-progress)*samples));
+  const i=Math.floor(u),t=u-i,a=seg.points[i],b=seg.points[i+1];
+  const dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz),sign=forward?1:-1;
+  const tx=sign*dx/len,tz=sign*dz/len;
+  return {x:a.x+dx*t-tz*lane,y:a.y+(b.y-a.y)*t,z:a.z+dz*t+tx*lane,
+    heading:Math.atan2(-tx,-tz),pitch:Math.atan2(sign*(b.y-a.y),len),tx,tz};
+}
+
 
 interface ActivePedestrian extends RenderPedestrian {
   nodeId: string;
@@ -96,7 +110,10 @@ export class DrivingEngine {
   private stats!: ReturnType<typeof getEffectiveCarStats>;
 
   // 自由 3D 平面物理状态
-  private cameraMode: CameraViewMode = 'cockpit';
+  private cameraMode: CameraViewMode = 'chase';
+  private simulationDebt = 0;
+  private lookYaw = 0;
+  private touchingEdge = false;
   private gear: GearShift = 'D';
   private doorsLocked = true;
   private doorOpenAmount = 0;
@@ -223,7 +240,9 @@ export class DrivingEngine {
     this.weather = rollWeatherForZone(order.zoneId, this.period.id);
     this.stats = getEffectiveCarStats(state.currentCarId, state.carUpgrades[state.currentCarId]);
 
-    this.cameraMode = state.cameraMode ?? 'cockpit';
+    this.cameraMode = state.cameraMode ?? 'chase';
+    this.simulationDebt = 0;
+    this.touchingEdge = false;
     this.gear = 'D';
     this.doorsLocked = true;
     this.doorOpenAmount = 0;
@@ -263,13 +282,14 @@ export class DrivingEngine {
     const fwdZ = p1.z - p0.z;
     const fl = Math.hypot(fwdX, fwdZ) || 1;
     this.playerHeading = Math.atan2(-fwdX, -fwdZ);
-    // 偏移到右侧车道 (+3.4m)
+    // 偏移到右侧车道 （内侧车道中央）
     const rightX = Math.cos(this.playerHeading);
     const rightZ = -Math.sin(this.playerHeading);
-    this.playerX = p0.x + (fwdX / fl) * 14 + rightX * 3.2;
+    this.playerX = p0.x + (fwdX / fl) * 14 + rightX * 1.75;
     this.playerY = p0.y;
-    this.playerZ = p0.z + (fwdZ / fl) * 14 + rightZ * 3.2;
-    this.signedSpeedKmh = 18;
+    this.playerZ = p0.z + (fwdZ / fl) * 14 + rightZ * 1.75;
+    this.playerY = cityRoadNetwork.projectToNearestRoad(this.playerX,this.playerZ).closestY + 0.02;
+    this.signedSpeedKmh = 0;
     this.steerAngleRad = 0;
     this.playerPitch = 0;
     this.playerRoll = 0;
@@ -398,7 +418,7 @@ export class DrivingEngine {
 
   private loop = (now: number): void => {
     this.rafId = requestAnimationFrame(this.loop);
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTimestamp) / 1000));
+    const dt = Math.min(0.20, Math.max(0, (now - this.lastTimestamp) / 1000));
     this.lastTimestamp = now;
 
     if (this.mode === 'showroom') {
@@ -409,11 +429,14 @@ export class DrivingEngine {
     if (this.finished) return;
 
     if (!this.paused) {
-      if (this.hitStopTimer > 0) {
-        this.hitStopTimer -= dt;
-        this.updateEffects(dt * 0.25);
-      } else {
-        this.stepSimulation(dt);
+      this.simulationDebt += dt;
+      const step = 1/60;
+      while (this.simulationDebt + 1e-9 >= step && !this.finished && !this.paused) {
+        this.simulationDebt -= step;
+        if (this.hitStopTimer > 0) {
+          this.hitStopTimer -= step;
+          this.updateEffects(step * 0.25);
+        } else this.stepSimulation(step);
       }
     }
 
@@ -423,6 +446,7 @@ export class DrivingEngine {
   private stepSimulation(dt: number): void {
     this.timeSec += dt;
     const inp = this.input.sample(dt);
+    this.lookYaw = inp.lookYawOffset;
     const isRain = this.weather === 'rain';
     const hasNitroGear = this.saveState.ownedGears.includes('turbo_nitro');
 
@@ -567,6 +591,7 @@ export class DrivingEngine {
     const maxWheelRad = (0.62 - Math.min(0.36, absKmh * 0.0038)) * Math.min(1.25, 0.85 + this.stats.handling * 0.2);
     const frontWheelAngle = -inp.steerValue * maxWheelRad;
     const wheelbase = 2.85;
+    const previousHeading = this.playerHeading;
     if (Math.abs(speedMs) > 0.15) {
       const angularVel = (speedMs / wheelbase) * Math.tan(frontWheelAngle);
       this.playerHeading += angularVel * dt;
@@ -579,36 +604,40 @@ export class DrivingEngine {
 
     // 7. 投影到开放复杂路网：平滑更新高架桥坡度海拔 Y，并柔性限位在道路护栏内不穿进大楼！
     const prevProj = cityRoadNetwork.projectToNearestRoad(this.playerX, this.playerZ);
-    const proj = cityRoadNetwork.projectToNearestRoad(nextX, nextZ);
-    const maxOffRoad = proj.nearNode ? 13.5 : proj.segment.width * 0.52;
-
-    if (proj.distFromCenter > maxOffRoad) {
-      // 柔性贴着路缘滑动反弹，绝不卡死！
-      const pushX = proj.closestX - nextX;
-      const pushZ = proj.closestZ - nextZ;
-      const plen = Math.hypot(pushX, pushZ) || 1;
-      const over = proj.distFromCenter - maxOffRoad;
-      this.playerX = nextX + (pushX / plen) * over;
-      this.playerZ = nextZ + (pushZ / plen) * over;
-
-      if (absKmh > 28 && this.tireSoundCooldown <= 0) {
-        this.handleBarrierScrape();
-        this.tireSoundCooldown = 1.0;
-        this.signedSpeedKmh *= 0.65;
-      }
-    } else {
-      this.playerX = nextX;
-      this.playerZ = nextZ;
+    const pose = {x:nextX,z:nextZ,heading:this.playerHeading,...playerSize(this.stats.car.styleTag)};
+    let clipped = false;
+    if (Math.abs(speedMs)>0.001 && !fitsRoad(pose)) {
+      this.playerHeading = previousHeading;
+      pose.heading = previousHeading;
+      // Retain only travel parallel to the curb when the body can fit.
+      const along = ((nextX-this.playerX)*prevProj.tangentX+(nextZ-this.playerZ)*prevProj.tangentZ);
+      pose.x=this.playerX+along*prevProj.tangentX;
+      pose.z=this.playerZ+along*prevProj.tangentZ;
+      if (!fitsRoad(pose)) { pose.x=this.playerX; pose.z=this.playerZ; }
+      if (!this.touchingEdge && absKmh>28) this.handleBarrierScrape();
+      const parallel=Math.abs(fwdX*prevProj.tangentX+fwdZ*prevProj.tangentZ);
+      this.signedSpeedKmh *= parallel < 0.12 ? 0 : Math.exp(-dt*7);
+      clipped=true;
     }
-
-    // 平滑插值高架桥上下坡海拔 Y & 车身俯仰坡度
-    const targetY = proj.closestY;
-    const slopePitch = Math.max(-0.14, Math.min(0.14, (targetY - this.playerY) * 1.4));
-    this.playerY += (targetY - this.playerY) * Math.min(1, dt * 12);
+    this.touchingEdge=clipped;
+    const struck=this.traffic.find(n=>Math.abs(n.y-this.playerY)<2.2 && overlaps(pose,{...n,...trafficSize(n.spec.kind)}));
+    if (struck) {
+      this.playerHeading=previousHeading;
+      if (struck.hitCooldown<=0 && absKmh>5) this.handleVehicleCollision(struck);
+      struck.hitCooldown=1;
+      this.signedSpeedKmh=0;
+    } else {
+      this.playerX=pose.x; this.playerZ=pose.z;
+    }
+    const proj=cityRoadNetwork.projectToNearestRoad(this.playerX,this.playerZ);
+    const ahead=cityRoadNetwork.projectToNearestRoad(this.playerX+fwdX*1.38,this.playerZ+fwdZ*1.38);
+    const rear=cityRoadNetwork.projectToNearestRoad(this.playerX-fwdX*1.38,this.playerZ-fwdZ*1.38);
+    this.playerY=(ahead.closestY+rear.closestY)*0.5+0.021;
+    const slopePitch=Math.atan2(ahead.closestY-rear.closestY,2.76);
     this.currentSpeedLimit = proj.segment.speedLimit;
 
     const accelRate = (this.signedSpeedKmh - prevSpeed) / Math.max(0.01, dt);
-    const desiredPitch = Math.max(-0.08, Math.min(0.08, accelRate * 0.0005 + slopePitch));
+    const desiredPitch = Math.max(-0.08, Math.min(0.08, accelRate * 0.00014 + slopePitch));
     this.playerPitch += (desiredPitch - this.playerPitch) * Math.min(1, dt * 8);
     const desiredRoll = Math.max(-0.055, Math.min(0.055, inp.steerValue * Math.min(1, absKmh / 45) * 0.045));
     this.playerRoll += (desiredRoll - this.playerRoll) * Math.min(1, dt * 9);
@@ -947,15 +976,18 @@ export class DrivingEngine {
         laneOffset,
         baseSpeedMs: spec.baseSpeedKmh / 3.6,
         currentSpeedMs: spec.baseSpeedKmh / 3.6,
-        x: 0,
+        x: Infinity,
         y: 0,
-        z: 0,
+        z: Infinity,
         heading: 0,
         braking: false,
         hitCooldown: 0,
         nearMissed: false,
       });
     }
+
+    this.updateLightsTrafficAndPeds(0);
+    this.traffic=this.traffic.filter(n=>Number.isFinite(n.x));
 
     // 在带斑马线的红绿灯路口生成 20 名真实行走过街的 3D 行人！
     let pedIdx = 0;
@@ -998,75 +1030,77 @@ export class DrivingEngine {
     for (const npc of this.traffic) {
       if (npc.hitCooldown > 0) npc.hitCooldown -= dt;
 
-      const pts = npc.forward ? npc.segment.points : [...npc.segment.points].reverse();
-      const totalSegs = pts.length - 1;
-      const fIdx = Math.max(0, Math.min(totalSegs - 0.001, npc.segProgress * totalSegs));
-      const i0 = Math.floor(fIdx);
-      const frac = fIdx - i0;
-      const a = pts[i0];
-      const b = pts[Math.min(totalSegs, i0 + 1)];
-
-      const dx = b.x - a.x;
-      const dz = b.z - a.z;
-      const sl = Math.hypot(dx, dz) || 1;
-      const heading = Math.atan2(-dx, -dz);
-      const rightX = Math.cos(heading);
-      const rightZ = -Math.sin(heading);
-
-      npc.x = a.x + dx * frac + rightX * npc.laneOffset;
-      npc.y = a.y + (b.y - a.y) * frac;
-      npc.z = a.z + dz * frac + rightZ * npc.laneOffset;
-      npc.heading = heading;
-
-      // 路口红灯前主动刹停
-      let targetSpeed = npc.baseSpeedMs;
-      npc.braking = false;
-      if (npc.segProgress > 0.78 && npc.segProgress < 0.94) {
-        const endNodeId = npc.forward ? npc.segment.to : npc.segment.from;
-        const lState = this.lightStates.get(endNodeId);
-        if (lState) {
-          const isNS = Math.abs(dz) >= Math.abs(dx);
-          const color = isNS ? lState.nsState : lState.ewState;
-          if (color === 'red' || color === 'yellow') {
-            targetSpeed = 0;
-            npc.braking = true;
-          }
+      const initial=lanePose(npc.segment,npc.forward,npc.segProgress,npc.laneOffset);
+      const initialized=Number.isFinite(npc.x);
+      const origin=initialized ? npc : initial;
+      const toPlayerX=this.playerX-origin.x, toPlayerZ=this.playerZ-origin.z;
+      const distP=Math.hypot(toPlayerX,toPlayerZ);
+      let targetSpeed=npc.baseSpeedMs;
+      const endNodeId=npc.forward?npc.segment.to:npc.segment.from;
+      const light=this.lightStates.get(endNodeId);
+      const remaining=(1-npc.segProgress)*npc.segment.length;
+      if (!npc.turn && light && remaining>13 && remaining<28) {
+        const phase=Math.abs(initial.tz)>Math.abs(initial.tx)?light.nsState:light.ewState;
+        if(phase!=='green')targetSpeed=Math.min(targetSpeed,Math.max(0,remaining-15)*1.7);
+      }
+      if(distP<14 && (toPlayerX*initial.tx+toPlayerZ*initial.tz)>0 &&
+          Math.abs(-toPlayerX*initial.tz+toPlayerZ*initial.tx)<2.4)targetSpeed=0;
+      npc.braking=targetSpeed<npc.baseSpeedMs*0.65;
+      npc.currentSpeedMs+=(targetSpeed-npc.currentSpeedMs)*Math.min(1,dt*4.5);
+      const travel=npc.currentSpeedMs*dt;
+      const cornerCut=12;
+      let progress=npc.segProgress+travel/npc.segment.length;
+      if (!npc.turn && initialized && remaining<=cornerCut) {
+        const choices=(cityRoadNetwork.adjacency.get(endNodeId)??[]).filter(e=>e.seg!==npc.segment);
+        const next=choices[Math.floor(Math.random()*choices.length)];
+        if(next) {
+          const forward=next.seg.from===endNodeId;
+          const end=lanePose(next.seg,forward,cornerCut/next.seg.length,npc.laneOffset);
+          const cross=initial.tx*end.tz-initial.tz*end.tx;
+          const node=cityRoadNetwork.nodes.get(endNodeId)!;
+          const run=Math.abs(cross)>0.15 ? ((end.x-origin.x)*end.tz-(end.z-origin.z)*end.tx)/cross : Math.hypot(end.x-origin.x,end.z-origin.z)/2;
+          const control={x:origin.x+initial.tx*run,z:origin.z+initial.tz*run,y:node.y};
+          const length=(Math.hypot(control.x-origin.x,control.z-origin.z)+Math.hypot(end.x-control.x,end.z-control.z)+Math.hypot(end.x-origin.x,end.z-origin.z))/2;
+          npc.turn={edge:next.seg,forward,start:{x:origin.x,y:origin.y,z:origin.z},control,end,t:0,length};
         }
       }
-
-      // 避让正前方的玩家车辆
-      const toPlayerX = this.playerX - npc.x;
-      const toPlayerZ = this.playerZ - npc.z;
-      const distP = Math.hypot(toPlayerX, toPlayerZ);
-      if (distP < 12 && (toPlayerX * (dx / sl) + toPlayerZ * (dz / sl)) / (distP || 1) > 0.75) {
-        targetSpeed = 0;
-        npc.braking = true;
+      const turn=npc.turn;
+      const pose=lanePose(npc.segment,npc.forward,progress,npc.laneOffset);
+      let t=0;
+      if(turn) {
+        t=Math.min(1,turn.t+travel/Math.max(1,turn.length));
+        const u=1-t,{start,control,end}=turn;
+        pose.x=u*u*start.x+2*u*t*control.x+t*t*end.x;
+        pose.y=u*u*start.y+2*u*t*control.y+t*t*end.y;
+        pose.z=u*u*start.z+2*u*t*control.z+t*t*end.z;
+        const tx=u*(control.x-start.x)+t*(end.x-control.x),tz=u*(control.z-start.z)+t*(end.z-control.z);
+        pose.heading=Math.atan2(-tx,-tz);
+        pose.pitch=Math.atan2(u*(control.y-start.y)+t*(end.y-control.y),Math.hypot(tx,tz));
       }
-
-      npc.currentSpeedMs += (targetSpeed - npc.currentSpeedMs) * Math.min(1, dt * 4.5);
-      npc.segProgress += (npc.currentSpeedMs * dt) / Math.max(10, npc.segment.length);
-
-      // 驶过路口后自动选择下一条直行或左/右转路段（真正动态拐弯车流！）
-      if (npc.segProgress >= 1.0) {
-        const arrivedNodeId = npc.forward ? npc.segment.to : npc.segment.from;
-        const edges = cityRoadNetwork.adjacency.get(arrivedNodeId) ?? [];
-        const choices = edges.filter((e) => e.seg.id !== npc.segment.id);
-        const picked = choices.length > 0 ? choices[Math.floor(Math.random() * choices.length)] : edges[0];
-        if (picked) {
-          npc.segment = picked.seg;
-          npc.forward = picked.seg.from === arrivedNodeId;
-          npc.segProgress = 0.02;
+      const bounds={...pose,...trafficSize(npc.spec.kind)};
+      const player={x:this.playerX,z:this.playerZ,heading:this.playerHeading,...playerSize(this.stats.car.styleTag)};
+      if ((Math.abs(pose.y-this.playerY)<2.2 && overlaps(bounds,player)) ||
+          this.traffic.some(other=>other!==npc && Math.abs(other.y-pose.y)<2.5 && overlaps(bounds,{...other,...trafficSize(other.spec.kind)}))) {
+        npc.braking=true; npc.currentSpeedMs=0;
+        continue;
+      }
+      npc.x=pose.x; npc.y=pose.y; npc.z=pose.z; npc.heading=pose.heading; npc.pitch=pose.pitch;
+      if(turn) {
+        turn.t=t;
+        if(t>=1) {
+          npc.segment=turn.edge; npc.forward=turn.forward;
+          npc.segProgress=cornerCut/npc.segment.length; npc.turn=undefined;
         }
-      }
+      } else npc.segProgress=progress;
 
       // 与玩家碰撞 & 擦肩判定
       if (Math.abs(npc.y - this.playerY) < 2.2) {
         const d = Math.hypot(npc.x - this.playerX, npc.z - this.playerZ);
-        const hitRadius = npc.spec.isEbike ? 1.85 : npc.spec.kind === 'truck' ? 3.2 : 2.35;
-        if (d < hitRadius && npc.hitCooldown <= 0) {
-          npc.hitCooldown = 1.4;
-          this.handleVehicleCollision(npc);
-        } else if (!npc.nearMissed && Math.abs(this.signedSpeedKmh) > 52 && d < hitRadius + 1.2 && d > hitRadius + 0.1) {
+        const hitRadius = npc.spec.isEbike ? 1.65 : 2.5;
+        if (!npc.nearMissed && Math.abs(this.signedSpeedKmh) > 52 && d < hitRadius + 1.2 && !overlaps(
+          {x:this.playerX,z:this.playerZ,heading:this.playerHeading,...playerSize(this.stats.car.styleTag)},
+          {...npc,...trafficSize(npc.spec.kind)}
+        )) {
           npc.nearMissed = true;
           this.nearMissCount += 1;
           this.nitroCharge = Math.min(100, this.nitroCharge + 12);
@@ -1206,7 +1240,7 @@ export class DrivingEngine {
       this.playerHeading,
       this.navPathPoints
     );
-    const inpLook = this.input.sample(0).lookYawOffset;
+    const inpLook = this.lookYaw;
 
     const stopBeacon: RenderStopBeacon = {
       x: this.targetPos.x,

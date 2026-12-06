@@ -121,6 +121,19 @@ class ShunfengApp {
     document.getElementById('btn-start-game')?.addEventListener('click', () => {
       audioEngine.unlock();
       audioEngine.playGrabSuccess();
+      if (this.state.licensePoints<=0) { this.enterLobby(); this.openLicenseSchool(); return; }
+      if (this.state.completedTrips + this.state.failedTrips > 0) {
+        this.enterLobby();
+        const best=this.orders.reduce((a,b)=>computeGrabChance(this.state,a)>=computeGrabChance(this.state,b)?a:b);
+        this.handleGrabOrder(best.id);
+        return;
+      }
+      const order=generateRideOrder(this.state,Date.now());
+      this.ui.showScreen('driving');
+      this.driving.startTrip(this.state,order);
+    });
+    document.getElementById('btn-lobby')?.addEventListener('click',()=>{
+      audioEngine.unlock();
       this.enterLobby();
     });
 

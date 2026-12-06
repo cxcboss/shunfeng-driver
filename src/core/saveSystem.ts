@@ -1,7 +1,7 @@
 import { CAR_MAP, CARS, createDefaultUpgrades } from '../data/cars';
 import type { CarUpgrades, GearId, SaveState } from '../types';
 
-export const SAVE_VERSION = 1;
+export const SAVE_VERSION = 2;
 const PRIMARY_KEY = 'shunfeng_driver_save_v1';
 const BACKUP_KEY = 'shunfeng_driver_save_v1_bak';
 
@@ -53,7 +53,7 @@ export function createInitialSave(): SaveState {
     reviews: [],
     achievements: [],
     controlMode: 'wheel',
-    cameraMode: 'cockpit',
+    cameraMode: 'chase',
     muted: false,
     reducedShake: false,
   };
@@ -127,7 +127,7 @@ export function sanitizeSave(raw: unknown): SaveState | null {
       ? obj.achievements.filter((a): a is string => typeof a === 'string')
       : [],
     controlMode: obj.controlMode === 'buttons' ? 'buttons' : 'wheel',
-    cameraMode: obj.cameraMode === 'chase' ? 'chase' : 'cockpit',
+    cameraMode: version >= 2 && obj.cameraMode === 'cockpit' ? 'cockpit' : 'chase',
     muted: Boolean(obj.muted),
     reducedShake: Boolean(obj.reducedShake),
   };

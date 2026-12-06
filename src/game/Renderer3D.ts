@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { boomFraction, trafficSize, type Solid } from './DrivingGeometry';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   CameraViewMode,
@@ -10,6 +12,7 @@ import type {
 import type { TrafficCarSpec } from '../core/trafficModel';
 import { cityRoadNetwork, type NavInstruction, type RoadSegment } from './CityRoadNetwork';
 import {
+  disposeVehicleRig,
   buildDetailedPlayerCar3D,
   buildDetailedTrafficCar3D,
   buildHuman3D,
@@ -27,6 +30,7 @@ export interface RenderNpcCar {
   z: number;
   heading: number;
   braking: boolean;
+  pitch?:number;
 }
 
 export interface RenderPedestrian {
@@ -146,10 +150,14 @@ export class DrivingRenderer3D {
   private beaconPassenger!: Human3DRig;
   private rainPoints: THREE.Points | null = null;
 
-  private chaseCamPos = new THREE.Vector3(0, 5.2, 10.5);
+  private chaseHeading: number | null = null;
+  private lastRenderTime = -1;
+  private boomLength = 1;
+  private overheadBlend=0;
+  private solids: Solid[] = [];
   private wheelSpin = 0;
   private lastDashDrawSec = -1;
-  private showroomAngle = 0.65;
+  private showroomAngle = -0.65;
   private cityBuilt = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -161,9 +169,9 @@ export class DrivingRenderer3D {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, matchMedia('(pointer:coarse)').matches ? 1.35 : 1.75));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.toneMappingExposure = 1.02;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(64, 16 / 9, 0.1, 420);
@@ -204,19 +212,13 @@ export class DrivingRenderer3D {
 
   /** 确保玩家 3D 座驾与驾驶舱已按当前车型加载 */
   public ensureCarModel(carDef: CarDefinition): void {
-    if (this.builtCarId === carDef.id && this.playerCarRig && this.cockpitRig) return;
-    if (this.playerCarRig) this.scene.remove(this.playerCarRig.root);
-    if (this.cockpitRig) this.scene.remove(this.cockpitRig.root);
+    if (this.builtCarId === carDef.id && this.playerCarRig) return;
+    if (this.playerCarRig) {this.scene.remove(this.playerCarRig.root);disposeVehicleRig(this.playerCarRig.root);}
+    if (this.cockpitRig) {this.scene.remove(this.cockpitRig.root);disposeVehicleRig(this.cockpitRig.root,[this.leftMirrorRT.texture,this.centerMirrorRT.texture,this.rightMirrorRT.texture]);}
 
     this.playerCarRig = buildDetailedPlayerCar3D(carDef);
-    this.cockpitRig = buildWidescreenCockpit3D(
-      carDef,
-      this.leftMirrorRT.texture,
-      this.centerMirrorRT.texture,
-      this.rightMirrorRT.texture
-    );
+    this.cockpitRig=null;
     this.scene.add(this.playerCarRig.root);
-    this.scene.add(this.cockpitRig.root);
     this.builtCarId = carDef.id;
   }
 
@@ -248,7 +250,7 @@ export class DrivingRenderer3D {
     this.sunLight = new THREE.DirectionalLight(sunColor, period.isNight ? 0.85 : 2.2);
     this.sunLight.position.set(80, 120, 60);
     this.scene.add(this.sunLight);
-    this.scene.environmentIntensity = period.isNight ? 0.45 : 0.82;
+    this.scene.environmentIntensity = period.isNight ? 0.45 : 0.68;
 
     if (this.playerCarRig) {
       for (const hl of this.playerCarRig.headlights) {
@@ -259,6 +261,8 @@ export class DrivingRenderer3D {
     // 阵雨粒子
     if (this.rainPoints) {
       this.scene.remove(this.rainPoints);
+      this.rainPoints.geometry.dispose();
+      (this.rainPoints.material as THREE.Material).dispose();
       this.rainPoints = null;
     }
     if (weather === 'rain') {
@@ -284,18 +288,23 @@ export class DrivingRenderer3D {
    */
   public renderShowroom(dt: number, carDef: CarDefinition, period: TimePeriodConfig): void {
     this.ensureCarModel(carDef);
-    if (!this.playerCarRig || !this.cockpitRig) return;
+    if (!this.playerCarRig) return;
 
-    this.cockpitRig.root.visible = false;
+    this.chaseHeading=null;
+    this.lastRenderTime=-1;
+    if(this.cockpitRig)this.cockpitRig.root.visible = false;
+    this.playerCarRig.root.visible = true;
     this.playerCarRig.bodyGroup.visible = true;
     this.beaconGroup.visible = false;
     this.navArrowGroup.visible = false;
+    for(const item of this.trafficMeshes.values())item.root.visible=false;
+    for(const rig of this.pedMeshes.values())rig.root.visible=false;
 
     // 把爱车停在星耀 CBD 中心宽阔大道上展示
     const baseNode = cityRoadNetwork.nodes.get('2_2')!;
-    const cx = baseNode.x;
-    const cy = baseNode.y;
-    const cz = baseNode.z;
+    const cx = baseNode.x + 3.4;
+    const cy = baseNode.y + 0.02;
+    const cz = baseNode.z + 28;
 
     this.playerCarRig.root.position.set(cx, cy, cz);
     this.playerCarRig.root.rotation.set(0, 0.4, 0);
@@ -311,7 +320,7 @@ export class DrivingRenderer3D {
     this.camera.updateProjectionMatrix();
     this.camera.position.set(
       cx + Math.cos(this.showroomAngle) * radius,
-      cy + 2.25,
+      cy + 1.88,
       cz + Math.sin(this.showroomAngle) * radius
     );
     this.camera.lookAt(cx + 0.9, cy + 0.78, cz);
@@ -323,7 +332,7 @@ export class DrivingRenderer3D {
   /** 渲染一帧开放世界 3D 驾驶（含真·三后视镜实时反射！） */
   public renderDriving(frame: RenderOpenWorldFrame, carDef: CarDefinition): void {
     this.ensureCarModel(carDef);
-    if (!this.playerCarRig || !this.cockpitRig) return;
+    if (!this.playerCarRig) return;
 
     this.navArrowGroup.visible = true;
 
@@ -331,10 +340,14 @@ export class DrivingRenderer3D {
     const pRig = this.playerCarRig;
     pRig.root.position.set(frame.playerX, frame.playerY, frame.playerZ);
     pRig.root.rotation.y = frame.playerHeading;
-    pRig.bodyGroup.rotation.x = frame.playerPitch;
+    pRig.root.rotation.order='YXZ';
+    pRig.root.rotation.x=frame.playerPitch;
+    pRig.bodyGroup.rotation.x=0;
     pRig.bodyGroup.rotation.z = frame.playerRoll;
 
-    this.wheelSpin -= (frame.signedSpeedKmh / 3.6) * 0.045;
+    const dt=this.lastRenderTime<0 ? 0 : Math.min(0.2,Math.max(0,frame.timeSec-this.lastRenderTime));
+    this.lastRenderTime=frame.timeSec;
+    this.wheelSpin -= (frame.signedSpeedKmh / 3.6) * dt / 0.36;
     for (const w of pRig.wheels) w.rotation.x = this.wheelSpin;
     const steerTurn = Math.max(-0.46, Math.min(0.46, -frame.steerAngleRad * 0.24));
     for (const piv of pRig.frontWheelPivots) piv.rotation.y = steerTurn;
@@ -377,7 +390,14 @@ export class DrivingRenderer3D {
     const rightZ = -Math.sin(frame.playerHeading);
 
     // 3. ★ 第一人称时隔帧轮询渲染左/中/右三面真实 3D 后视镜（低 GPU 负载同时丝滑实时映出两旁与后方车辆！）
-    if (isCockpit) {
+    if (isCockpit && !this.cockpitRig) {
+      this.cockpitRig=buildWidescreenCockpit3D(carDef,this.leftMirrorRT.texture,this.centerMirrorRT.texture,this.rightMirrorRT.texture);
+      this.scene.add(this.cockpitRig.root);
+      this.lastDashDrawSec=-1;
+    }
+    if (isCockpit && this.cockpitRig) {
+      this.chaseHeading=null;
+      pRig.root.visible=false;
       this.mirrorFrameCounter = (this.mirrorFrameCounter + 1) % 6;
       if (this.mirrorFrameCounter % 2 === 0) {
         this.cockpitRig.root.visible = false;
@@ -430,7 +450,8 @@ export class DrivingRenderer3D {
     }
 
     // 4. 渲染主视口（第一人称沉浸驾驶舱 / 第三人称车外追尾）
-    this.cockpitRig.root.visible = isCockpit;
+    if(this.cockpitRig)this.cockpitRig.root.visible = isCockpit;
+    pRig.root.visible = !isCockpit;
     pRig.bodyGroup.visible = !isCockpit;
 
     const aspect = this.camera.aspect;
@@ -438,11 +459,11 @@ export class DrivingRenderer3D {
     const baseFov = isCockpit ? (isPortrait ? 82 : 66) : isPortrait ? 68 : 56;
     const targetFov = baseFov + Math.min(9, frame.playerSpeedKmh * 0.06) + (frame.nitroActive ? 7 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
-      this.camera.fov += (targetFov - this.camera.fov) * 0.12;
+      this.camera.fov += (targetFov - this.camera.fov) * (this.chaseHeading===null ? 1 : 1-Math.exp(-dt*9));
       this.camera.updateProjectionMatrix();
     }
 
-    if (isCockpit) {
+    if (isCockpit && this.cockpitRig) {
       // 主驾头部位置（支持左右环顾微转头看后视镜与两侧车窗！）
       const eyeX = frame.playerX - rightX * 0.34 + frame.shakeX * 0.012;
       const eyeY = frame.playerY + 1.38 + frame.shakeY * 0.008;
@@ -480,27 +501,36 @@ export class DrivingRenderer3D {
         this.drawCockpitDisplays(frame);
       }
     } else {
-      // 第三人称车外丝滑高机位追尾镜头
-      const chaseDist = isPortrait ? 10.2 : 8.4;
-      const chaseH = isPortrait ? 4.8 : 3.6;
-      const desiredX = frame.playerX - fwdX * chaseDist;
-      const desiredY = frame.playerY + chaseH;
-      const desiredZ = frame.playerZ - fwdZ * chaseDist;
-
-      this.chaseCamPos.x += (desiredX - this.chaseCamPos.x) * 0.14;
-      this.chaseCamPos.y += (desiredY - this.chaseCamPos.y) * 0.14;
-      this.chaseCamPos.z += (desiredZ - this.chaseCamPos.z) * 0.14;
-
-      this.camera.position.set(
-        this.chaseCamPos.x + frame.shakeX * 0.02,
-        this.chaseCamPos.y + frame.shakeY * 0.02,
-        this.chaseCamPos.z
-      );
-      this.camera.lookAt(
-        frame.playerX + fwdX * 10,
-        frame.playerY + 1.05,
-        frame.playerZ + fwdZ * 10
-      );
+      const first=this.chaseHeading===null;
+      const last=this.chaseHeading ?? frame.playerHeading;
+      const angle=Math.atan2(Math.sin(frame.playerHeading-last),Math.cos(frame.playerHeading-last));
+      this.chaseHeading=last+angle*(1-Math.exp(-dt*9));
+      const sin=Math.sin(this.chaseHeading), cos=Math.cos(this.chaseHeading);
+      const distance=isPortrait ? 7.6 : 6.65+Math.min(1.0,frame.playerSpeedKmh/120);
+      // Anchor above the roof so even a fully retracted boom clears the body.
+      const anchor=new THREE.Vector3(frame.playerX,frame.playerY+2.14,frame.playerZ);
+      const desired=new THREE.Vector3(anchor.x+sin*distance+cos*2.35,anchor.y+1.38,anchor.z+cos*distance-sin*2.35);
+      const obstacles=this.solids.filter(box=>Math.abs(box.x-anchor.x)<=box.halfWidth+box.halfLength+10 &&
+        Math.abs(box.z-anchor.z)<=box.halfWidth+box.halfLength+10);
+      for(const npc of frame.traffic) {
+        if(Math.hypot(npc.x-anchor.x,npc.z-anchor.z)>15)continue;
+        obstacles.push({...npc,...trafficSize(npc.spec.kind),bottom:npc.y,top:npc.y+(npc.spec.kind==='truck'?3.2:1.85)});
+      }
+      const clearance=(end:THREE.Vector3)=>obstacles.reduce((fraction,box)=>
+        Math.min(fraction,boomFraction(anchor,end,box)),1);
+      const lowLimit=clearance(desired);
+      // If a tall vehicle fills the rear view, lift the camera above our roof.
+      const lift=THREE.MathUtils.clamp((0.78-lowLimit)/0.28,0,1);
+      this.overheadBlend=first?lift:Math.max(lift,this.overheadBlend*Math.exp(-dt*3.4));
+      const high=new THREE.Vector3(anchor.x+sin*3.65+cos*0.8,anchor.y+4.65,anchor.z+cos*3.65-sin*0.8);
+      desired.lerp(high,this.overheadBlend);
+      const limit=clearance(desired);
+      this.boomLength=first ? limit : Math.min(limit,this.boomLength+(1-this.boomLength)*(1-Math.exp(-dt*4)));
+      this.camera.position.copy(anchor).lerp(desired,this.boomLength);
+      const ground=cityRoadNetwork.projectToNearestRoad(this.camera.position.x,this.camera.position.z);
+      const floor=ground.distFromCenter<=ground.segment.width/2+0.2 ? ground.closestY : 0;
+      this.camera.position.y=Math.max(floor+0.42,this.camera.position.y);
+      this.camera.lookAt(frame.playerX-sin*(3.3-this.overheadBlend*2.4),frame.playerY+1.0,frame.playerZ-cos*(3.3-this.overheadBlend*2.4));
     }
 
     if (this.flashEl) {
@@ -578,7 +608,7 @@ export class DrivingRenderer3D {
     // 1. 广阔基底大地与东侧蔚蓝滨海海面
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(1200, 1200),
-      new THREE.MeshStandardMaterial({ color: 0x1e2532, roughness: 0.94 })
+      new THREE.MeshStandardMaterial({ color: 0x718174, roughness: 0.94 })
     );
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.08;
@@ -598,7 +628,41 @@ export class DrivingRenderer3D {
     const bridgeRailMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.55, roughness: 0.35 });
     const pillarMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.8 });
 
+    const paving=new THREE.MeshStandardMaterial({color:0xb5afa0,roughness:0.98});
+    const bark=new THREE.MeshStandardMaterial({color:0x695346,roughness:0.95});
+    const leaves=[0x476552,0x638060,0x778865].map(color=>new THREE.MeshStandardMaterial({color,roughness:1,flatShading:true}));
+    const trunkGeometry=new THREE.CylinderGeometry(0.14,0.21,3.3,7);
+    const crownGeometry=new THREE.IcosahedronGeometry(1,1);
+    const shadowMaterial=new THREE.MeshBasicMaterial({color:0x718579});
+    const shadeGeometry=new THREE.CircleGeometry(2.25,16).rotateX(-Math.PI/2);
     for (const seg of cityRoadNetwork.segments) {
+      for(let i=0;i<seg.points.length-1;i++) {
+        const a=seg.points[i], b=seg.points[i+1];
+        const dx=b.x-a.x,dz=b.z-a.z,span=Math.hypot(dx,dz),yaw=Math.atan2(dx,dz);
+        if(seg.isOverpass) {
+          const deck=new THREE.Mesh(new THREE.BoxGeometry(seg.width+0.46,0.45,span+0.015),pillarMat);
+          deck.position.set((a.x+b.x)/2,(a.y+b.y)/2-0.245,(a.z+b.z)/2);
+          deck.rotation.set(-Math.atan2(b.y-a.y,span),yaw,0,'YXZ');
+          this.worldGroup.add(deck);
+          continue;
+        }
+        if(i===0||i===seg.points.length-2)continue;
+        for(const side of [-1,1]) {
+          const x=(a.x+b.x)/2-dz/span*side*8.96;
+          const z=(a.z+b.z)/2+dx/span*side*8.96;
+          const sidewalk=new THREE.Mesh(new THREE.BoxGeometry(3.45,0.16,span+0.09),paving);
+          sidewalk.rotation.y=yaw; sidewalk.position.set(x,0.026,z);
+          this.worldGroup.add(sidewalk);
+          if(i%3!==1)continue;
+          const tx=x-dz/span*side*2.95,tz=z+dx/span*side*2.95;
+          const trunk=new THREE.Mesh(trunkGeometry,bark);trunk.position.set(tx,1.52,tz);
+          const crown=new THREE.Mesh(crownGeometry,leaves[(i+(side+1)/2)%3]);
+          crown.scale.set(2.12,2.62,1.85);crown.rotation.y=i*0.63;crown.position.set(tx,4.45,tz);
+          const shade=new THREE.Mesh(shadeGeometry,shadowMaterial);shade.position.set(tx+0.30,-0.063,tz+0.15);
+          this.worldGroup.add(trunk,crown,shade);
+          this.solids.push({x:tx,z:tz,heading:0,halfWidth:1.9,halfLength:1.9,bottom:2.0,top:7.1});
+        }
+      }
       this.buildRoadRibbonMesh(seg, roadMat, bridgeRailMat, pillarMat);
     }
 
@@ -608,7 +672,7 @@ export class DrivingRenderer3D {
 
     for (const node of cityRoadNetwork.nodes.values()) {
       const plaza = new THREE.Mesh(new THREE.BoxGeometry(16.2, 0.26, 16.2), plazaMat);
-      plaza.position.set(node.x, node.y - 0.12, node.z);
+      plaza.position.set(node.x, node.y - 0.107, node.z);
       this.worldGroup.add(plaza);
 
       if (node.y > 0.5) {
@@ -645,6 +709,23 @@ export class DrivingRenderer3D {
 
     // 4. 在 3x3 内部街区地块与外圈建造不同风貌的 3D 摩天大楼、夜市商铺、滨海椰树与山林！
     this.buildCityDistrictBlocks();
+    this.worldGroup.updateMatrixWorld(true);
+    const batches=new Map<string,{mat:THREE.Material; geometries:THREE.BufferGeometry[]}>();
+    this.worldGroup.traverse(obj=>{
+      if (!(obj instanceof THREE.Mesh) || Array.isArray(obj.material)) return;
+      const p=new THREE.Vector3().setFromMatrixPosition(obj.matrixWorld);
+      const key=obj.material.uuid+':'+Math.floor(p.x/70)+':'+Math.floor(p.z/70);
+      let batch=batches.get(key);
+      if (!batch) { batch={mat:obj.material,geometries:[]}; batches.set(key,batch); }
+      const g=obj.geometry.index ? obj.geometry.toNonIndexed() : obj.geometry.clone();
+      batch.geometries.push(g.applyMatrix4(obj.matrixWorld));
+    });
+    this.worldGroup.clear();
+    for(const {mat,geometries} of batches.values()) {
+      const merged=mergeGeometries(geometries);
+      if(merged)this.worldGroup.add(new THREE.Mesh(merged,mat));
+      for(const g of geometries)g.dispose();
+    }
   }
 
   private buildRoadRibbonMesh(
@@ -689,18 +770,25 @@ export class DrivingRenderer3D {
         pier.position.set(p.x, p.y / 2 - 0.05, p.z);
         this.worldGroup.add(pier);
       }
-      if (seg.isOverpass && i < pts.length - 1) {
+      if (i < pts.length - 1) {
         const pNext = pts[i + 1];
-        const segLen = Math.hypot(pNext.x - p.x, pNext.z - p.z);
+        const span=Math.hypot(pNext.x-p.x,pNext.z-p.z);
+        const trimA=i===0?8.35:0, trimB=i===pts.length-2?8.35:0;
+        const segLen=span-trimA-trimB;
+        const tMid=0.5+(trimA-trimB)/(2*span);
+        const railHeight=seg.isOverpass?0.88:0.14;
         const ang = Math.atan2(pNext.x - p.x, pNext.z - p.z);
         for (const side of [-1, 1]) {
-          const rail = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.05, segLen + 0.3), railMat);
+          const rail = new THREE.Mesh(new THREE.BoxGeometry(seg.isOverpass?0.28:0.52, railHeight, segLen + 0.02), seg.isOverpass?railMat:pillarMat);
           rail.position.set(
-            (p.x + pNext.x) / 2 + rx * side * (halfW + 0.2),
-            (p.y + pNext.y) / 2 + 0.5,
-            (p.z + pNext.z) / 2 + rz * side * (halfW + 0.2)
+            p.x+(pNext.x-p.x)*tMid + rx * side * (halfW + 0.2),
+            p.y+(pNext.y-p.y)*tMid + railHeight/2,
+            p.z+(pNext.z-p.z)*tMid + rz * side * (halfW + 0.2)
           );
+          rail.rotation.order='YXZ';
           rail.rotation.y = ang;
+          rail.rotation.x=-Math.atan2(pNext.y-p.y,span);
+          this.solids.push({x:rail.position.x,z:rail.position.z,heading:ang,halfWidth:0.2,halfLength:segLen/2,bottom:Math.min(p.y,pNext.y),top:Math.max(p.y,pNext.y)+railHeight});
           this.worldGroup.add(rail);
         }
       }
@@ -717,12 +805,15 @@ export class DrivingRenderer3D {
     if (seg.hasSpeedCamera) {
       const c = seg.hasSpeedCamera;
       const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 5.2, 8), railMat);
-      pole.position.set(c.x + 8.0, c.y + 2.6, c.z);
+      const mid=pts.length>>1;
+      const dx=pts[mid+1].x-pts[mid-1].x, dz=pts[mid+1].z-pts[mid-1].z, len=Math.hypot(dx,dz);
+      pole.position.set(c.x-8.0*dz/len,c.y+2.6,c.z+8.0*dx/len);
+      this.solids.push({x:pole.position.x,z:pole.position.z,heading:0,halfWidth:0.3,halfLength:0.3,bottom:c.y,top:c.y+5.3});
       const box = new THREE.Mesh(
         new THREE.BoxGeometry(0.6, 0.4, 0.6),
         new THREE.MeshStandardMaterial({ color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 0.4 })
       );
-      box.position.set(c.x + 7.2, c.y + 4.9, c.z);
+      box.position.set(pole.position.x,c.y+5.1,pole.position.z);
       this.worldGroup.add(pole, box);
     }
   }
@@ -765,6 +856,8 @@ export class DrivingRenderer3D {
       b2.position.set(-2.08, 5.05, 0.18);
 
       g.add(pole, arm, box, b0, b1, b2);
+      this.solids.push({x:g.position.x,z:g.position.z,heading:0,halfWidth:0.18,halfLength:0.18,bottom:y,top:y+5.45});
+      this.solids.push({x:g.position.x-1.8*Math.cos(cfg.rotY),z:g.position.z+1.8*Math.sin(cfg.rotY),heading:cfg.rotY,halfWidth:1.85,halfLength:0.24,bottom:y+4.68,top:y+5.48});
       this.worldGroup.add(g);
     }
 
@@ -772,10 +865,13 @@ export class DrivingRenderer3D {
   }
 
   private buildCityDistrictBlocks(): void {
-    const texCbd = this.createDistrictFacadeTexture('#1e293b', '#38bdf8', false);
-    const texCbd2 = this.createDistrictFacadeTexture('#1e3a5f', '#22d3ee', false);
-    const texMarket = this.createDistrictFacadeTexture('#452727', '#fb7185', true);
-    const texCoastal = this.createDistrictFacadeTexture('#115e59', '#34d399', false);
+    const awning=new THREE.MeshStandardMaterial({color:0xaf6547,roughness:0.79});
+    const storefront=new THREE.MeshStandardMaterial({color:0x344f59,metalness:0.22,roughness:0.41});
+    const ledge=new THREE.MeshStandardMaterial({color:0x85989e,roughness:0.8});
+    const texCbd = this.createDistrictFacadeTexture('#64808a', '#95afae', false);
+    const texCbd2 = this.createDistrictFacadeTexture('#566d79', '#84a5b3', false);
+    const texMarket = this.createDistrictFacadeTexture('#9f6e55', '#ddad76', true);
+    const texCoastal = this.createDistrictFacadeTexture('#72908a', '#b5c4b5', false);
 
     // 3x3 街区内部中心地块 + 外围环城天际线
     const blockCenters: Array<{ cx: number; cz: number; kind: 'cbd' | 'market' | 'coastal' | 'mountain' }> = [];
@@ -833,6 +929,22 @@ export class DrivingRenderer3D {
         const b = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bd), mat);
         b.position.set(cx + ox, bh / 2, cz + oz);
         this.worldGroup.add(b);
+        this.solids.push({x:b.position.x,z:b.position.z,heading:0,halfWidth:bw/2,halfLength:bd/2,bottom:0,top:bh+2});
+        const cornice=new THREE.Mesh(new THREE.BoxGeometry(bw+0.55,0.65,bd+0.55),ledge);
+        cornice.position.set(b.position.x,bh,b.position.z);
+        const penthouse=new THREE.Mesh(new THREE.BoxGeometry(bw*0.64,Math.min(4,bh*0.14),bd*0.62),ledge);
+        penthouse.position.set(b.position.x,bh+Math.min(4,bh*0.14)/2,b.position.z);
+        const plinth=new THREE.Mesh(new THREE.BoxGeometry(bw+1.2,0.35,bd+1.2),ledge);
+        plinth.position.set(b.position.x,0.16,b.position.z);
+        this.worldGroup.add(cornice,penthouse,plinth);
+        const sign=j<2?-1:1;
+        const faceZ=b.position.z+sign*(bd/2+0.20);
+        const canopy=new THREE.Mesh(new THREE.BoxGeometry(bw*0.86,0.36,2.2),kind==='market'?awning:ledge);
+        canopy.position.set(b.position.x,3.05,faceZ);
+        this.worldGroup.add(canopy);
+        const door=new THREE.Mesh(new THREE.BoxGeometry(bw*0.51,2.65,0.4),storefront);
+        door.position.set(b.position.x,1.52,faceZ);
+        this.worldGroup.add(door);
       }
     }
 
@@ -885,7 +997,7 @@ export class DrivingRenderer3D {
     c.width = 512;
     c.height = 512;
     const ctx = c.getContext('2d')!;
-    ctx.fillStyle = '#282f3b';
+    ctx.fillStyle = '#343d45';
     ctx.fillRect(0, 0, 512, 512);
     for (let i = 0; i < 2000; i++) {
       ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.07)';
@@ -897,8 +1009,8 @@ export class DrivingRenderer3D {
     ctx.fillRect(495, 0, 7, 512);
     // 中央双黄线（双向四车道极清晰！）
     ctx.fillStyle = '#facc15';
-    ctx.fillRect(248, 0, 6, 512);
-    ctx.fillRect(258, 0, 6, 512);
+    ctx.fillRect(249, 0, 4, 512);
+    ctx.fillRect(258, 0, 4, 512);
     // 左右同向车道虚线
     ctx.fillStyle = '#e2e8f0';
     for (const lx of [128, 384]) {
@@ -920,15 +1032,19 @@ export class DrivingRenderer3D {
     const ctx = c.getContext('2d')!;
     ctx.fillStyle = base;
     ctx.fillRect(0, 0, 256, 512);
-    for (let r = 1; r < 15; r++) {
+    const floors=isMarket?5:12;
+    const step=438/floors;
+    for (let r = 0; r < floors; r++) {
       for (let col = 0; col < 5; col++) {
         ctx.fillStyle =
           Math.random() > 0.45
             ? Math.random() > 0.3
-              ? 'rgba(254,243,199,0.82)'
+              ? 'rgba(175,205,213,0.72)'
               : neon
             : 'rgba(15,23,42,0.72)';
-        ctx.fillRect(16 + col * 46, r * 32 + 6, 30, 18);
+        ctx.fillRect(9 + col * 50, r * step + 5, 41, step*0.66);
+        ctx.fillStyle='rgba(220,231,226,0.35)';
+        ctx.fillRect(9+col*50,r*step+4,41,2);
       }
     }
     ctx.fillStyle = isMarket ? '#7f1d1d' : '#111827';
@@ -939,7 +1055,7 @@ export class DrivingRenderer3D {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = isMarket ? '#fef08a' : '#e0f2fe';
-    ctx.fillText(isMarket ? '夜市烧烤 · 小龙虾' : '星耀国际中心', 128, 482);
+    for(let bay=0;bay<5;bay++) {ctx.fillStyle=bay===2?'#273943':'#4f6770';ctx.fillRect(8+bay*50,464,39,46);}
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
@@ -1014,7 +1130,7 @@ export class DrivingRenderer3D {
           a.z + (b.z - a.z) * t
         );
         arrow.rotation.y = yaw;
-        const pulse = 0.45 + 0.5 * Math.sin(timeSec * 6.5 - poolIdx * 0.7);
+        const pulse = 0.60 + 0.18 * Math.sin(timeSec * 6.5 - poolIdx * 0.7);
         (arrow.material as THREE.MeshBasicMaterial).opacity = pulse;
         poolIdx++;
         nextSpawn += 9.5;
@@ -1078,19 +1194,28 @@ export class DrivingRenderer3D {
     const alive = new Set<number>();
     for (const npc of traffic) {
       alive.add(npc.id);
+      const p=this.playerCarRig!.root.position;
+      if((npc.x-p.x)**2+(npc.z-p.z)**2>145**2) {
+        const existing=this.trafficMeshes.get(npc.id); if(existing) existing.root.visible=false;
+        continue;
+      }
       let item = this.trafficMeshes.get(npc.id);
       if (!item) {
         item = buildDetailedTrafficCar3D(npc.spec);
         this.scene.add(item.root);
         this.trafficMeshes.set(npc.id, item);
       }
-      item.root.position.set(npc.x, npc.y, npc.z);
+      item.root.position.set(npc.x, npc.y+0.018, npc.z);
+      item.root.visible=true;
       item.root.rotation.y = npc.heading;
+      item.root.rotation.order='YXZ';
+      item.root.rotation.x=npc.pitch ?? 0;
       item.brakeLightMat.emissiveIntensity = npc.braking ? 3.2 : 0.4;
     }
     for (const [id, item] of this.trafficMeshes.entries()) {
       if (!alive.has(id)) {
         this.scene.remove(item.root);
+        disposeVehicleRig(item.root);
         this.trafficMeshes.delete(id);
       }
     }
@@ -1106,6 +1231,7 @@ export class DrivingRenderer3D {
         this.scene.add(rig.root);
         this.pedMeshes.set(ped.id, rig);
       }
+      rig.root.visible=true;
       rig.root.position.set(ped.x, ped.y, ped.z);
       rig.root.rotation.y = ped.heading;
       const swing = Math.sin(ped.walkPhase) * 0.58;
@@ -1117,6 +1243,7 @@ export class DrivingRenderer3D {
     for (const [id, rig] of this.pedMeshes.entries()) {
       if (!alive.has(id)) {
         this.scene.remove(rig.root);
+        disposeVehicleRig(rig.root);
         this.pedMeshes.delete(id);
       }
     }

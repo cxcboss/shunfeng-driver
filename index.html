@@ -25,7 +25,7 @@
       <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
       <!-- 竖屏打开时的轻量横屏建议角标（不阻断游玩） -->
-      <div class="rotate-tip">📱 横屏游玩体验完整三后视镜视野</div>
+      <div class="rotate-tip">横屏驾驶</div>
 
       <!-- ==================== 1. 极简 3D 实景主标题层 ==================== -->
       <section id="screen-splash" class="overlay-layer screen-splash is-active">
@@ -34,7 +34,8 @@
             <div class="brand-sub">OPEN CITY 3D SIMULATOR</div>
             <h1 class="brand-title">顺风老司机</h1>
           </div>
-          <button id="btn-start-game" class="game-btn-primary">开始出车 ▶</button>
+          <div class="splash-actions"><button id="btn-lobby" class="hud-mini-btn">接单大厅</button>
+          <button id="btn-start-game" class="game-btn-primary">开始出车 ▶</button></div>
         </div>
       </section>
 
@@ -120,7 +121,7 @@
               </div>
               <div class="set-row">
                 <span>默认视角</span>
-                <button id="btn-toggle-camera-pref" class="mini-action-btn">车内</button>
+                <button id="btn-toggle-camera-pref" class="mini-action-btn">车外</button>
               </div>
               <div class="set-row">
                 <span>减弱震动</span>

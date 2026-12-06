@@ -283,6 +283,11 @@ export class CityRoadNetwork {
     let bestTz = -1;
 
     for (const seg of this.segments) {
+      const first=seg.points[0],last=seg.points[seg.points.length-1];
+      // Curved roads bow at most 11 m beyond their end points.
+      const dx=Math.max(0,Math.min(first.x,last.x)-12-x,x-Math.max(first.x,last.x)-12);
+      const dz=Math.max(0,Math.min(first.z,last.z)-12-z,z-Math.max(first.z,last.z)-12);
+      if(dx*dx+dz*dz>=bestDistSq)continue;
       const pts = seg.points;
       for (let i = 0; i < pts.length - 1; i++) {
         const p0 = pts[i];

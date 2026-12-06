@@ -61,21 +61,23 @@ export class UIManager {
   }
 
   public toast(text: string, tone: 'info' | 'good' | 'warn' | 'danger' = 'info'): void {
+    const inDriving = document.body.classList.contains('in-driving');
+    const maxToasts = inDriving ? 1 : 3;
+    while (this.toastRoot.children.length >= maxToasts) {
+      this.toastRoot.firstChild?.remove();
+    }
+
     const item = document.createElement('div');
     item.className = `toast-item tone-${tone}`;
     item.textContent = text;
     this.toastRoot.appendChild(item);
-
-    while (this.toastRoot.children.length > 3) {
-      this.toastRoot.firstChild?.remove();
-    }
 
     window.setTimeout(() => {
       item.style.opacity = '0';
       item.style.transform = 'translateY(-6px)';
       item.style.transition = 'opacity 0.2s ease, transform 0.2s ease';
       window.setTimeout(() => item.remove(), 220);
-    }, 3100);
+    }, inDriving ? 2200 : 3000);
   }
 
   /** 渲染大厅顶部状态条、横幅、车况与各区域筛选条 */
@@ -425,15 +427,62 @@ export class UIManager {
         .join('');
     }
 
-    this.setText('btn-toggle-control', state.controlMode === 'drag' ? '👆 单指滑动' : '◀▶ 按钮转向');
+    this.setText('btn-toggle-control', state.controlMode === 'wheel' ? '🛞 拟真方向盘' : '◀▶ 按钮转向');
+    this.setText('btn-toggle-camera-pref', state.cameraMode === 'cockpit' ? '🚘 第一人称车内' : '🎥 第三人称车外');
     this.setText('btn-toggle-shake', state.reducedShake ? '已开启' : '关闭');
   }
 
-  /** 更新实时驾驶 HUD */
-  public updateDrivingHud(hud: DrivingHudState, controlMode: 'drag' | 'buttons'): void {
+  /** 更新实时 3D 驾驶 HUD（含方向盘转角、档位高亮、车门解锁脉冲提示与双视角标识） */
+  public updateDrivingHud(hud: DrivingHudState, controlMode: 'wheel' | 'buttons'): void {
     const controlsEl = document.getElementById('drive-controls')!;
-    controlsEl.classList.toggle('mode-drag', controlMode === 'drag');
+    controlsEl.classList.toggle('mode-wheel', controlMode === 'wheel');
     controlsEl.classList.toggle('mode-buttons', controlMode === 'buttons');
+
+    // 同步左下角触控 SVG 方向盘旋转角度
+    const wheelSvg = document.getElementById('ctrl-wheel-svg');
+    if (wheelSvg) {
+      const deg = (hud.steerAngleRad * 180) / Math.PI * 0.95;
+      wheelSvg.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+    }
+
+    // 视角切换按钮文案
+    this.setText('btn-camera-switch', hud.cameraMode === 'cockpit' ? '🎥 车内' : '🎥 车外');
+
+    // 档位高亮 P / R / D
+    document.querySelectorAll('.gear-btn').forEach((btn) => {
+      const g = (btn as HTMLElement).dataset.gear;
+      btn.classList.toggle('is-active', g === hud.gear);
+    });
+
+    // 车门开锁 / 落锁按钮状态与到站金光脉冲提醒
+    const lockBtn = document.getElementById('ctrl-door-lock');
+    if (lockBtn) {
+      const needUnlock = hud.boardingStatus === 'need_unlock';
+      const needLock = hud.boardingStatus === 'need_lock_hint';
+      lockBtn.classList.toggle('is-locked', hud.doorsLocked);
+      lockBtn.classList.toggle('is-unlocked', !hud.doorsLocked);
+      lockBtn.classList.toggle('is-attention', needUnlock || needLock);
+      this.setText('ctrl-lock-ico', hud.doorOpen ? '🚪' : hud.doorsLocked ? '🔒' : '🔓');
+      this.setText(
+        'ctrl-lock-txt',
+        needUnlock ? '点我开门' : needLock ? '点我锁门' : hud.doorsLocked ? '已锁门' : '已解锁'
+      );
+    }
+
+    // 雨刮开关状态
+    document.getElementById('ctrl-wipers')?.classList.toggle('is-on', hud.wipersOn);
+
+    // 站台停靠/解锁上下车大引导条
+    const boardBanner = document.getElementById('hud-boarding-banner');
+    if (boardBanner) {
+      if (hud.boardingPrompt) {
+        boardBanner.textContent = hud.boardingPrompt;
+        boardBanner.classList.remove('hidden');
+        boardBanner.classList.toggle('is-info', hud.boardingStatus === 'boarding_anim' || hud.boardingStatus === 'need_lock_hint');
+      } else {
+        boardBanner.classList.add('hidden');
+      }
+    }
 
     this.setText('hud-passenger-avatar', hud.passengerAvatar);
     this.setText('hud-target-label', hud.targetLabel);
@@ -445,7 +494,7 @@ export class UIManager {
     timerEl.textContent = hud.timeRemaining >= 0 ? `${hud.timeRemaining}s` : `超时 ${Math.abs(hud.timeRemaining)}s`;
     timerEl.classList.toggle('is-urgent', hud.timeRemaining <= 8);
 
-    this.setText('hud-dist-rem', hud.inStopZone ? '📍 已进站！减速停稳' : `距目标 ${hud.distanceRemaining}m`);
+    this.setText('hud-dist-rem', hud.inStopZone ? '📍 已进光柱停靠区' : `距目标 ${hud.distanceRemaining}m`);
     const pct = Math.max(4, Math.min(100, ((hud.totalPhaseDistance - hud.distanceRemaining) / hud.totalPhaseDistance) * 100));
     const fill = document.getElementById('hud-progress-fill');
     if (fill) fill.style.width = `${pct}%`;
@@ -466,8 +515,9 @@ export class UIManager {
 
     this.setText('hud-speed-limit', `${hud.speedLimitKmh}`);
     this.setText('hud-speed-val', `${hud.speedKmh}`);
+    this.setText('hud-gear-mini', `${hud.gear} · km/h`);
     document.getElementById('hud-speed-box')?.classList.toggle('is-speeding', hud.isSpeeding);
-    this.setText('hud-nitro-txt', hud.nitroActive ? '喷射中' : `${hud.nitroCharge}%`);
+    this.setText('hud-nitro-txt', hud.nitroActive ? '喷射' : `${hud.nitroCharge}%`);
 
     // 路况浮标提醒
     const alertsRow = document.getElementById('hud-alerts-row')!;

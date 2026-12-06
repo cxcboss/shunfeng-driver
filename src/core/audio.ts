@@ -233,6 +233,63 @@ export class AudioEngine {
     ]);
   }
 
+  /** 汽车中控车门开锁 / 落锁“咔哒”清脆机械声 */
+  public playDoorLock(locked: boolean): void {
+    this.playToneSequence(
+      locked
+        ? [
+            { freq: 620, dur: 0.035, delay: 0, type: 'square', vol: 0.14 },
+            { freq: 440, dur: 0.045, delay: 0.055, type: 'triangle', vol: 0.16 },
+          ]
+        : [
+            { freq: 480, dur: 0.035, delay: 0, type: 'square', vol: 0.13 },
+            { freq: 760, dur: 0.05, delay: 0.05, type: 'triangle', vol: 0.15 },
+          ]
+    );
+  }
+
+  /** 车门打开 / 厚重关门“砰”音效 */
+  public playDoorOpenClose(open: boolean): void {
+    this.unlock();
+    if (!this.ctx || !this.sfxGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    if (open) {
+      osc.frequency.setValueAtTime(140, now);
+      osc.frequency.exponentialRampToValueAtTime(260, now + 0.14);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    } else {
+      osc.frequency.setValueAtTime(135, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.18);
+      g.gain.setValueAtTime(0.32, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    }
+    osc.connect(g);
+    g.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + 0.22);
+  }
+
+  /** P/R/D 换挡清脆机械拨档声 */
+  public playGearShift(): void {
+    this.playToneSequence([
+      { freq: 340, dur: 0.03, delay: 0, type: 'triangle', vol: 0.14 },
+      { freq: 580, dur: 0.04, delay: 0.035, type: 'sine', vol: 0.12 },
+    ]);
+  }
+
+  /** 乘客在锁着的车门外“咚咚咚”拍车窗提醒 */
+  public playPassengerKnock(): void {
+    this.playToneSequence([
+      { freq: 210, dur: 0.045, delay: 0, type: 'triangle', vol: 0.22 },
+      { freq: 230, dur: 0.045, delay: 0.12, type: 'triangle', vol: 0.22 },
+      { freq: 220, dur: 0.05, delay: 0.24, type: 'triangle', vol: 0.22 },
+    ]);
+  }
+
   /** 轮胎轻刹/漂移提示 */
   public playTireScreech(): void {
     this.unlock();

@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#0b1120" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>顺风老司机 · 都市顺风车模拟手游</title>
+    <title>顺风老司机 3D · 第一人称都市顺风车模拟手游</title>
     <link
       rel="icon"
       href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f172a'/><text x='50' y='68' text-anchor='middle' font-size='58'>🚕</text></svg>"
@@ -24,25 +24,25 @@
       <section id="screen-splash" class="screen screen-splash is-active">
         <div class="splash-bg-glow"></div>
         <div class="splash-content">
-          <div class="splash-badge">CITY RIDE PRO · 竖屏都市驾驶</div>
+          <div class="splash-badge">CITY RIDE 3D · 第一人称沉浸驾驶舱</div>
           <div class="splash-logo-car">🚕</div>
-          <h1 class="splash-title">顺风老司机</h1>
+          <h1 class="splash-title">顺风老司机 3D</h1>
           <p class="splash-subtitle">
-            抢神单 · 避豪车 · 守交规 · 遇奇葩乘客<br />
+            真 3D 车内/车外双视角 · 手搓方向盘 · 挂档解锁开门接乘客<br />
             从五菱宏光一路逆袭到霓虹超跑车神！
           </p>
 
           <div class="splash-features">
-            <div class="feat-pill">👆 单指丝滑变道</div>
-            <div class="feat-pill">⚡ 真实抢单博弈</div>
-            <div class="feat-pill">🎭 25+ 爆笑奇遇</div>
-            <div class="feat-pill">🔧 买车深度改装</div>
+            <div class="feat-pill">🎥 车内/车外 3D 视角</div>
+            <div class="feat-pill">🛞 方向盘+P/R/D挂档</div>
+            <div class="feat-pill">🔓 解锁车门放客上下车</div>
+            <div class="feat-pill">🎭 抢单博弈+25+奇遇</div>
           </div>
 
           <button id="btn-start-game" class="btn-primary btn-xl pulse-glow">
-            🚀 立即出车接单
+            🚀 上车点火接单
           </button>
-          <p class="splash-hint">手机单手竖屏极佳 · 电脑支持方向键 / WASD + 空格鸣笛</p>
+          <p class="splash-hint">手机竖屏拟真手搓方向盘 · 电脑支持 WASD / C切视角 / L锁门 / P·R·D挂档</p>
         </div>
       </section>
 
@@ -177,9 +177,16 @@
               <div class="setting-row">
                 <div>
                   <div class="setting-title">驾驶转向方式</div>
-                  <div class="setting-desc">单指在路面左右滑动更丝滑，也可切双按钮</div>
+                  <div class="setting-desc">拟真手搓大方向盘，或切换为左右按钮转向</div>
                 </div>
-                <button id="btn-toggle-control" class="btn-secondary-sm">👆 单指滑动</button>
+                <button id="btn-toggle-control" class="btn-secondary-sm">🛞 拟真方向盘</button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">默认 3D 驾驶视角</div>
+                  <div class="setting-desc">第一人称车内驾驶舱，或第三人称车外追尾</div>
+                </div>
+                <button id="btn-toggle-camera-pref" class="btn-secondary-sm">🚘 第一人称车内</button>
               </div>
               <div class="setting-row">
                 <div>
@@ -220,9 +227,11 @@
         </nav>
       </section>
 
-      <!-- ==================== 竖屏实时驾驶场景 ==================== -->
+      <!-- ==================== 3D 竖屏实时驾驶场景 ==================== -->
       <section id="screen-driving" class="screen screen-driving">
         <canvas id="game-canvas" class="game-canvas"></canvas>
+        <!-- 违章抓拍闪光 / 撞击红闪覆层 -->
+        <div id="drive-screen-flash" class="drive-screen-flash"></div>
 
         <!-- 顶部悬浮驾驶导航 HUD -->
         <div class="drive-hud-top">
@@ -238,20 +247,20 @@
               </div>
             </div>
             <div class="hud-right-tools">
-              <div id="hud-timer" class="hud-timer">28s</div>
+              <div id="hud-timer" class="hud-timer">38s</div>
+              <button id="btn-camera-switch" class="hud-cam-btn" title="切换第一/第三人称视角 (C)">🎥 车内</button>
               <button id="btn-drive-pause" class="hud-pause-btn" title="暂停">⏸</button>
             </div>
           </div>
 
           <div class="hud-progress-row">
-            <span id="hud-dist-rem" class="hud-dist-txt">距目标 320m</span>
+            <span id="hud-dist-rem" class="hud-dist-txt">距目标 220m</span>
             <div class="hud-progress-track">
               <div id="hud-progress-fill" class="hud-progress-fill" style="width: 10%"></div>
             </div>
-            <span id="hud-fines-live" class="hud-fine-txt">罚单 ¥0</span>
+            <span id="hud-fines-live" class="hud-fine-txt">零违章 ✨</span>
           </div>
 
-          <!-- 舒适度与车况双微条 -->
           <div class="hud-meters-row">
             <div class="mini-meter">
               <span>😊 满意</span>
@@ -265,50 +274,103 @@
 
           <!-- 动态路况警示胶囊（红绿灯 / 电子狗 / 静音区） -->
           <div id="hud-alerts-row" class="hud-alerts-row"></div>
+          <!-- 乘客停靠/开锁上下车核心引导胶囊 -->
+          <div id="hud-boarding-banner" class="boarding-banner hidden"></div>
         </div>
 
         <!-- 左侧悬浮电子速度表 & 限速标志 -->
         <div class="hud-speed-cluster">
           <div id="hud-speed-limit" class="speed-limit-sign">70</div>
           <div id="hud-speed-box" class="speed-readout">
-            <strong id="hud-speed-val">48</strong>
-            <span>km/h</span>
+            <strong id="hud-speed-val">30</strong>
+            <span id="hud-gear-mini">D · km/h</span>
           </div>
         </div>
 
-        <!-- 底部防误触移动端驾驶操控面板 -->
-        <div id="drive-controls" class="drive-controls mode-drag">
-          <!-- 仅按钮模式显示的左右转向键 -->
-          <div class="steer-btn-group">
-            <button id="ctrl-left" class="pedal-btn pedal-steer">◀</button>
-            <button id="ctrl-right" class="pedal-btn pedal-steer">▶</button>
+        <!-- 底部拟真汽车中控台 + 方向盘 + 金属刹车油门踏板 -->
+        <div id="drive-controls" class="drive-controls-3d mode-wheel">
+          <!-- 中控实体功能条：P/R/D 档位 + 车门开锁/关锁 + 雨刮 + 喇叭 + 氮气 -->
+          <div class="cockpit-console-bar">
+            <div class="gear-selector" role="group" aria-label="档位切换">
+              <button class="gear-btn" data-gear="P">P</button>
+              <button class="gear-btn" data-gear="R">R</button>
+              <button class="gear-btn is-active" data-gear="D">D</button>
+            </div>
+
+            <button id="ctrl-door-lock" class="console-btn console-lock is-locked">
+              <span id="ctrl-lock-ico">🔒</span>
+              <span id="ctrl-lock-txt">已锁门</span>
+            </button>
+
+            <button id="ctrl-wipers" class="console-btn" title="雨刮开关 (K)">
+              <span>🌧️</span>
+              <span>雨刮</span>
+            </button>
+
+            <button id="ctrl-horn" class="console-btn console-horn" title="鸣笛喇叭 (Space)">
+              <span>📯</span>
+              <span>喇叭</span>
+            </button>
+
+            <button id="ctrl-nitro" class="console-btn console-nitro" title="涡轮弹射 (Shift)">
+              <span>🔥</span>
+              <span id="hud-nitro-txt">60%</span>
+            </button>
           </div>
 
-          <!-- 左侧：刹车 & 鸣笛 -->
-          <div class="pedal-group-left">
-            <button id="ctrl-brake" class="pedal-btn pedal-brake">
-              <span class="p-ico">🛑</span>
-              <span class="p-lbl">刹车</span>
-            </button>
-            <button id="ctrl-horn" class="pedal-btn pedal-horn">
-              <span class="p-ico">📯</span>
-              <span class="p-lbl">鸣笛</span>
-            </button>
-          </div>
+          <!-- 底层主操：左下拟真大方向盘(或左右按钮) + 右下金属宽刹车/长油门双踏板 -->
+          <div class="cockpit-primary-row">
+            <!-- 方向盘操控区 -->
+            <div class="steering-zone">
+              <div id="ctrl-wheel" class="steering-wheel-pad" aria-label="方向盘">
+                <svg id="ctrl-wheel-svg" class="steering-wheel-svg" viewBox="0 0 140 140">
+                  <defs>
+                    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#334155" />
+                      <stop offset="50%" stop-color="#0f172a" />
+                      <stop offset="100%" stop-color="#1e293b" />
+                    </linearGradient>
+                    <linearGradient id="spokeGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stop-color="#94a3b8" />
+                      <stop offset="100%" stop-color="#334155" />
+                    </linearGradient>
+                  </defs>
+                  <!-- 外圈真皮方向盘环 -->
+                  <circle cx="70" cy="70" r="56" fill="none" stroke="url(#rimGrad)" stroke-width="15" />
+                  <circle cx="70" cy="70" r="56" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="1.5" />
+                  <!-- 12点钟方向运动红标 -->
+                  <rect x="65" y="6" width="10" height="16" rx="3" fill="#f43f5e" />
+                  <!-- 金属三辐条 -->
+                  <path d="M22 72 L54 67 L54 80 L24 82 Z" fill="url(#spokeGrad)" />
+                  <path d="M118 72 L86 67 L86 80 L116 82 Z" fill="url(#spokeGrad)" />
+                  <path d="M62 84 L78 84 L75 122 L65 122 Z" fill="url(#spokeGrad)" />
+                  <!-- 中心气囊盖与金标 -->
+                  <circle cx="70" cy="72" r="20" fill="#0f172a" stroke="#475569" stroke-width="2.5" />
+                  <circle cx="70" cy="72" r="9" fill="#facc15" />
+                  <text x="70" y="75" text-anchor="middle" font-size="9" font-weight="900" fill="#0f172a">🚕</text>
+                </svg>
+              </div>
 
-          <!-- 中间滑动操作提示 -->
-          <div class="drag-guide-pill">⇄ 滑动路面丝滑变道</div>
+              <!-- 按钮模式备选左右大按钮 -->
+              <div class="steer-btn-group">
+                <button id="ctrl-left" class="pedal-btn pedal-steer">◀</button>
+                <button id="ctrl-right" class="pedal-btn pedal-steer">▶</button>
+              </div>
+            </div>
 
-          <!-- 右侧：氮气 & 油门 -->
-          <div class="pedal-group-right">
-            <button id="ctrl-nitro" class="pedal-btn pedal-nitro">
-              <span class="p-ico">🔥</span>
-              <span id="hud-nitro-txt" class="p-lbl">弹射</span>
-            </button>
-            <button id="ctrl-gas" class="pedal-btn pedal-gas">
-              <span class="p-ico">⚡</span>
-              <span class="p-lbl">加速</span>
-            </button>
+            <!-- 右下真实汽车双踏板（宽刹车 + 长油门） -->
+            <div class="pedals-zone">
+              <button id="ctrl-brake" class="car-pedal pedal-brake-3d">
+                <div class="pedal-ribs"></div>
+                <span class="pedal-title">刹车</span>
+                <span class="pedal-sub">BRAKE</span>
+              </button>
+              <button id="ctrl-gas" class="car-pedal pedal-gas-3d">
+                <div class="pedal-ribs"></div>
+                <span class="pedal-title">油门</span>
+                <span class="pedal-sub">GAS</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>

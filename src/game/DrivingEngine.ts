@@ -5,8 +5,11 @@ import { getEffectiveCarStats } from '../data/cars';
 import { pickRoadEvent } from '../data/events';
 import { MAP_ZONE_MAP, rollWeatherForZone, TIME_PERIODS } from '../data/maps';
 import type {
+  BoardingStatus,
+  CameraViewMode,
   CarpoolOffer,
   DrivingHudState,
+  GearShift,
   MapZoneConfig,
   PenaltyRecord,
   RideOrder,
@@ -19,41 +22,57 @@ import type {
 } from '../types';
 import { InputController } from './InputController';
 import {
-  DrivingRenderer,
-  LOGICAL_WIDTH,
-  PIXELS_PER_METER,
-  PLAYER_SCREEN_Y,
-  type RenderFloatingText,
-  type RenderIntersection,
-  type RenderParticle,
-  type RenderQuietZone,
-  type RenderSkidMark,
-  type RenderSpeedCamera,
-  type RenderStopMarker,
-  type RenderTrafficCar,
-} from './Renderer';
+  DrivingRenderer3D,
+  type RenderCamera3D,
+  type RenderIntersection3D,
+  type RenderStop3D,
+  type RenderTraffic3D,
+} from './Renderer3D';
 
 export interface DrivingCallbacks {
   onHudUpdate: (hud: DrivingHudState) => void;
   onToast: (text: string, tone?: 'info' | 'good' | 'warn' | 'danger') => void;
+  onCameraModeChange: (mode: CameraViewMode) => void;
   onRoadEvent: (event: RoadEvent) => void;
   onCarpoolOffer: (offer: CarpoolOffer) => void;
   onTripComplete: (summary: TripSummary, remainingDurability: number, bonusLicense: number, viralBoost: number) => void;
 }
 
-interface InternalTraffic extends RenderTrafficCar {
+interface InternalTraffic3D extends RenderTraffic3D {
+  speedMs: number;
   targetLane: number;
   laneChangeCooldown: number;
   nearMissed: boolean;
   hitCooldown: number;
+  honkedReactTimer: number;
 }
 
+interface InternalIntersection3D extends RenderIntersection3D {
+  triggeredFine: boolean;
+}
+
+interface InternalCamera3D extends RenderCamera3D {
+  triggered: boolean;
+}
+
+interface QuietZoneSpan {
+  startMeters: number;
+  endMeters: number;
+  label: string;
+}
+
+/** 每条标准车道宽度（米） */
+const LANE_WIDTH_METERS = 3.5;
+
 /**
- * 《顺风老司机》核心 60fps 竖屏驾驶模拟引擎
- * 负责物理操控手感、AI 车流、红绿灯/电子眼/静音区交规、擦肩与撞车定损、顺路拼单与趣事触发
+ * 《顺风老司机 3D》核心 60fps 真实驾驶模拟引擎
+ * 完整支持：
+ * - 第一人称驾驶舱 / 第三人称车外双视角无缝切换
+ * - 拟真方向盘转向 + P/R/D 挂档（含真实倒车！）+ 车门开锁/落锁放乘客上下车完整交互
+ * - 动态车流、3D 豪车天价赔付、红绿灯、电子眼、禁鸣区、顺路拼单与 20+ 路上趣事
  */
 export class DrivingEngine {
-  private renderer: DrivingRenderer;
+  private renderer3d: DrivingRenderer3D;
   private input: InputController;
   private callbacks: DrivingCallbacks;
 
@@ -62,52 +81,65 @@ export class DrivingEngine {
   private paused = false;
   private finished = false;
 
-  // 当前单局静态上下文
+  // 单局上下文
   private saveState!: SaveState;
   private order!: RideOrder;
   private zone!: MapZoneConfig;
   private period!: TimePeriodConfig;
   private weather: WeatherType = 'clear';
   private stats!: ReturnType<typeof getEffectiveCarStats>;
+  private roadWidthMeters = 14.0;
 
-  // 道路几何布局
-  private roadLeft = 56;
-  private roadWidth = 308;
-  private laneWidth = 77;
+  // 玩家 3D 物理与座舱机械状态
+  private cameraMode: CameraViewMode = 'cockpit';
+  private gear: GearShift = 'D';
+  private doorsLocked = true;
+  private doorOpenAmount = 0; // 0 = 关闭，1 = 完全敞开
+  private doorTargetOpen = 0;
+  private wipersOn = false;
+  private unlockedDriveWarned = false;
 
-  // 玩家物理状态
-  private playerX = LOGICAL_WIDTH / 2;
+  private playerXMeters = 1.75;
   private playerVx = 0;
-  private playerWorldY = 0;
-  private playerSpeedKmh = 40;
+  private playerWorldMeters = 0;
+  /** 有符号车速：正值为前进，负值为 R 档倒车 (km/h) */
+  private signedSpeedKmh = 0;
+  private steerAngleRad = 0;
   private playerYaw = 0;
+  private playerPitch = 0;
+  private playerRoll = 0;
+
   private durability = 100;
-  private comfort = 85;
+  private comfort = 88;
   private nitroCharge = 60;
   private nitroActive = false;
+  private brakingVisual = false;
   private hornCooldown = 0;
-  private hornFlash = 0;
   private hitStopTimer = 0;
 
-  // 行程阶段与目标节点
+  // 行程阶段与“停车 -> 解锁 -> 3D乘客跑上/下车 -> 关门”仪式感状态机
   private phase: DrivingHudState['phase'] = 'to_pickup';
-  private phaseStartY = 0;
-  private phaseTargetY = 300;
-  private timeRemaining = 30;
+  private phaseStartMeters = 0;
+  private phaseTargetMeters = 280;
+  private mainDropoffMeters = 1050;
+  private timeRemaining = 36;
   private latePenaltyAppliedPickup = false;
   private latePenaltyAppliedDropoff = false;
   private pickupLateFailTimer = 0;
-  private stopHoldTimer = 0;
 
-  // 顺路拼单状态
+  private boardingStatus: BoardingStatus = 'driving';
+  private boardingAnimTimer = 0;
+  private passengerWalkProgress = 0; // 0=路边挥手, 1=车门旁
+  private knockReminderCooldown = 0;
+  private lockReminderTimer = 0;
+
+  // 顺路拼单
   private carpoolOfferTriggered = false;
   private activeCarpool: CarpoolOffer | null = null;
   private carpoolPickedUp = false;
   private carpoolCompleted = false;
-  private carpoolPickupY = 0;
-  private mainDropoffY = 0;
 
-  // 违章、事件与统计
+  // 罚单、事件与统计
   private penalties: PenaltyRecord[] = [];
   private eventMoneyDelta = 0;
   private eventTipBonus = 0;
@@ -116,21 +148,18 @@ export class DrivingEngine {
   private nearMissCount = 0;
   private eventsTriggered = 0;
   private usedEventIds = new Set<string>();
-  private nextEventWorldY = 0;
+  private nextEventWorldMeters = 0;
 
-  // 动态世界实体
+  // 动态 3D 世界实体
   private timeSec = 0;
   private nextEntityId = 1;
-  private traffic: InternalTraffic[] = [];
+  private traffic: InternalTraffic3D[] = [];
   private spawnTimer = 0;
-  private intersections: RenderIntersection[] = [];
-  private cameras: RenderSpeedCamera[] = [];
-  private quietZones: RenderQuietZone[] = [];
-  private particles: RenderParticle[] = [];
-  private skidMarks: RenderSkidMark[] = [];
-  private floatingTexts: RenderFloatingText[] = [];
+  private intersections: InternalIntersection3D[] = [];
+  private cameras: InternalCamera3D[] = [];
+  private quietZones: QuietZoneSpan[] = [];
 
-  // Game Feel 反馈变量
+  // Game Feel 镜头震动与反馈
   private trauma = 0;
   private shakeClock = 0;
   private cameraFlashAlpha = 0;
@@ -140,12 +169,12 @@ export class DrivingEngine {
   private tireSoundCooldown = 0;
 
   constructor(canvas: HTMLCanvasElement, input: InputController, callbacks: DrivingCallbacks) {
-    this.renderer = new DrivingRenderer(canvas);
+    this.renderer3d = new DrivingRenderer3D(canvas);
     this.input = input;
     this.callbacks = callbacks;
+    window.addEventListener('resize', () => this.renderer3d.resize());
   }
 
-  /** 启动一局新订单驾驶 */
   public startTrip(state: SaveState, order: RideOrder): void {
     this.stop();
     this.saveState = state;
@@ -155,41 +184,54 @@ export class DrivingEngine {
     this.weather = rollWeatherForZone(order.zoneId, this.period.id);
     this.stats = getEffectiveCarStats(state.currentCarId, state.carUpgrades[state.currentCarId]);
 
-    // 根据区域车道数自适应路面宽
-    this.roadWidth = this.zone.lanes === 4 ? 308 : 264;
-    this.roadLeft = Math.round((LOGICAL_WIDTH - this.roadWidth) / 2);
-    this.laneWidth = this.roadWidth / this.zone.lanes;
+    this.roadWidthMeters = this.zone.lanes * LANE_WIDTH_METERS;
+    this.cameraMode = state.cameraMode ?? 'cockpit';
+    this.gear = 'D';
+    this.doorsLocked = true;
+    this.doorOpenAmount = 0;
+    this.doorTargetOpen = 0;
+    this.wipersOn = this.weather === 'rain';
+    this.unlockedDriveWarned = false;
 
-    // 初始化玩家状态
-    this.playerX = this.getLaneCenterX(Math.min(this.zone.lanes - 1, Math.floor(this.zone.lanes / 2)));
+    // 起始位置放在偏右车道，方便进站接驾
+    this.playerXMeters = this.getLaneCenterX(Math.min(this.zone.lanes - 1, Math.floor(this.zone.lanes / 2)));
     this.playerVx = 0;
-    this.playerWorldY = 0;
-    this.playerSpeedKmh = Math.min(46, this.zone.speedLimit * 0.65);
+    this.playerWorldMeters = 0;
+    this.signedSpeedKmh = 28; // 平顺发车初速度
+    this.steerAngleRad = 0;
     this.playerYaw = 0;
+    this.playerPitch = 0;
+    this.playerRoll = 0;
+
     this.durability = state.carDurability[state.currentCarId] ?? this.stats.maxDurability;
     this.comfort = Math.min(100, this.stats.comfort + (state.ownedGears.includes('mint_water_kit') ? 10 : 0));
-    this.nitroCharge = state.ownedGears.includes('turbo_nitro') ? 100 : 45;
+    this.nitroCharge = state.ownedGears.includes('turbo_nitro') ? 100 : 50;
     this.nitroActive = false;
+    this.brakingVisual = false;
     this.hornCooldown = 0;
-    this.hornFlash = 0;
     this.hitStopTimer = 0;
 
-    // 行程节点
+    // 适当精炼单趟 3D 距离，让每一段既充实又节奏紧凑爽快
     this.phase = 'to_pickup';
-    this.phaseStartY = 0;
-    this.phaseTargetY = order.pickupDistance;
-    this.mainDropoffY = order.pickupDistance + order.tripDistance;
-    this.timeRemaining = order.pickupTimeLimit;
+    this.phaseStartMeters = 0;
+    this.phaseTargetMeters = Math.max(190, Math.round(order.pickupDistance * 0.72));
+    this.mainDropoffMeters = this.phaseTargetMeters + Math.max(460, Math.round(order.tripDistance * 0.74));
+    this.timeRemaining = order.pickupTimeLimit + 10;
     this.latePenaltyAppliedPickup = false;
     this.latePenaltyAppliedDropoff = false;
     this.pickupLateFailTimer = 0;
-    this.stopHoldTimer = 0;
 
-    // 拼单 & 事件
+    this.boardingStatus = 'driving';
+    this.boardingAnimTimer = 0;
+    this.passengerWalkProgress = 0;
+    this.knockReminderCooldown = 0;
+    this.lockReminderTimer = 0;
+
     this.carpoolOfferTriggered = false;
     this.activeCarpool = null;
     this.carpoolPickedUp = false;
     this.carpoolCompleted = false;
+
     this.penalties = [];
     this.eventMoneyDelta = 0;
     this.eventTipBonus = 0;
@@ -198,15 +240,10 @@ export class DrivingEngine {
     this.nearMissCount = 0;
     this.eventsTriggered = 0;
     this.usedEventIds.clear();
-    // 第一次趣事安排在接客后的 32%~55% 路程处
-    this.nextEventWorldY = order.pickupDistance + order.tripDistance * (0.3 + Math.random() * 0.22);
+    this.nextEventWorldMeters = this.phaseTargetMeters + (this.mainDropoffMeters - this.phaseTargetMeters) * (0.32 + Math.random() * 0.2);
 
-    // 清空实体并预生成沿途红绿灯、电子眼、静音区
     this.timeSec = 0;
     this.traffic = [];
-    this.particles = [];
-    this.skidMarks = [];
-    this.floatingTexts = [];
     this.radarWarnedIds.clear();
     this.trauma = 0;
     this.cameraFlashAlpha = 0;
@@ -214,13 +251,14 @@ export class DrivingEngine {
     this.paused = false;
     this.finished = false;
 
-    this.generateRoadInfrastructure(order.pickupDistance + order.tripDistance + 700);
+    this.generateRoadInfrastructure(this.mainDropoffMeters + 500);
+    this.renderer3d.setupTripScene(this.zone, this.period, this.weather, this.stats.car, this.roadWidthMeters);
     this.seedInitialTraffic();
     this.input.resetAll();
 
     audioEngine.startEngine(this.stats.car.tier === 'electric');
     this.callbacks.onToast(
-      `接单成功！前往【${order.pickupName}】接 ${order.passenger.avatar}${order.passenger.name}`,
+      `已进入 3D 驾驶舱！前往蓝色光柱停稳并按 🔓 解锁接 ${order.passenger.avatar}${order.passenger.name}`,
       'good'
     );
 
@@ -246,58 +284,43 @@ export class DrivingEngine {
     audioEngine.stopEngine();
   }
 
-  /** 应用玩家在趣事事件弹窗中的抉择结果 */
   public resolveRoadEventOption(option: RoadEventOption): void {
     const out = option.outcome;
     this.eventMoneyDelta += out.moneyDelta;
     this.eventTipBonus += out.tipDelta ?? 0;
     this.comfort = Math.max(0, Math.min(100, this.comfort + out.comfortDelta));
-    if (out.timeDelta) {
-      this.timeRemaining = Math.max(4, this.timeRemaining + out.timeDelta);
-    }
+    if (out.timeDelta) this.timeRemaining = Math.max(5, this.timeRemaining + out.timeDelta);
     if (out.durabilityDelta) {
       this.durability = Math.max(5, Math.min(this.stats.maxDurability, this.durability + out.durabilityDelta));
     }
-    if (out.licenseDelta) {
-      this.bonusLicenseDelta += out.licenseDelta;
-    }
-    if (out.viralBoostTrips) {
-      this.viralBoostGained += out.viralBoostTrips;
-    }
+    if (out.licenseDelta) this.bonusLicenseDelta += out.licenseDelta;
+    if (out.viralBoostTrips) this.viralBoostGained += out.viralBoostTrips;
 
     const totalGain = out.moneyDelta + (out.tipDelta ?? 0);
-    if (totalGain > 0) {
-      audioEngine.playCashRegister();
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 56, `+¥${totalGain} 奇遇收获!`, '#4ade80', 1.15);
-    } else if (totalGain < 0) {
-      audioEngine.playFineAlert();
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 56, `-¥${Math.abs(totalGain)}`, '#f87171', 1.15);
-    }
+    if (totalGain > 0) audioEngine.playCashRegister();
+    else if (totalGain < 0) audioEngine.playFineAlert();
 
     this.setPaused(false);
   }
 
-  /** 应用玩家对途中“顺路拼单”的选择 */
   public resolveCarpoolDecision(accept: boolean, offer: CarpoolOffer): void {
     if (accept) {
       this.activeCarpool = offer;
       this.carpoolPickedUp = false;
-      this.carpoolPickupY = this.playerWorldY + 190;
       this.phase = 'to_carpool_pickup';
-      this.phaseStartY = this.playerWorldY;
-      this.phaseTargetY = this.carpoolPickupY;
-      this.mainDropoffY += offer.extraDistance;
-      this.timeRemaining += offer.extraTimeLimit;
+      this.phaseStartMeters = this.playerWorldMeters;
+      this.phaseTargetMeters = this.playerWorldMeters + 165;
+      this.mainDropoffMeters += Math.round(offer.extraDistance * 0.72);
+      this.timeRemaining += offer.extraTimeLimit + 8;
+      this.passengerWalkProgress = 0;
       audioEngine.playGrabSuccess();
-      this.callbacks.onToast(`顺路拼单成功！前方 190m 停靠接 ${offer.passenger.avatar}${offer.passenger.name}`, 'good');
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 50, `顺路拼车 +¥${offer.bonusFare}!`, '#38bdf8', 1.15);
+      this.callbacks.onToast(`顺路拼单成功！前方 165m 蓝色光柱停车解锁接 ${offer.passenger.name}`, 'good');
     } else {
       this.callbacks.onToast('已婉拒顺路拼单，专心护送当前乘客！', 'info');
     }
     this.setPaused(false);
   }
 
-  /** 主动放弃本单（例如紧急退出返回大厅） */
   public abortTrip(): void {
     if (this.finished) return;
     this.finishTrip(false, '司机主动中途取消订单');
@@ -319,137 +342,218 @@ export class DrivingEngine {
       }
     }
 
-    this.renderCurrentFrame();
+    this.renderCurrent3DFrame();
   };
 
   private stepSimulation(dt: number): void {
     this.timeSec += dt;
-    const inp = this.input.sample();
+    const inp = this.input.sample(dt);
     const isRain = this.weather === 'rain';
     const hasNitroGear = this.saveState.ownedGears.includes('turbo_nitro');
 
-    // 1. 氮气超车逻辑
-    const wantsNitro = inp.nitro && this.nitroCharge > 8 && (hasNitroGear || this.stats.car.tier === 'supercar');
+    // 1. 视角切换（第一人称驾驶舱 ↔ 第三人称车外）
+    if (inp.toggleCameraPressed) {
+      this.cameraMode = this.cameraMode === 'cockpit' ? 'chase' : 'cockpit';
+      this.callbacks.onCameraModeChange(this.cameraMode);
+      audioEngine.playGearShift();
+      this.callbacks.onToast(
+        this.cameraMode === 'cockpit' ? '🎥 已切换：第一人称沉浸驾驶舱视角' : '🎥 已切换：第三人称车外追尾视角',
+        'info'
+      );
+    }
+
+    // 2. 雨刮开关
+    if (inp.toggleWipersPressed) {
+      this.wipersOn = !this.wipersOn;
+      audioEngine.playGearShift();
+      this.callbacks.onToast(this.wipersOn ? '🌧️ 前挡风玻璃雨刮已开启' : '🌧️ 雨刮已关闭', 'info');
+    }
+
+    // 3. 档位切换 P / R / D
+    if (inp.requestedGear && inp.requestedGear !== this.gear) {
+      const absSpd = Math.abs(this.signedSpeedKmh);
+      if (absSpd > 14 && (inp.requestedGear === 'P' || inp.requestedGear === 'R')) {
+        this.callbacks.onToast('⚠️ 请先踩刹车减速后再挂入 P / R 档！', 'warn');
+      } else {
+        this.gear = inp.requestedGear;
+        audioEngine.playGearShift();
+        if (this.gear === 'P') {
+          this.signedSpeedKmh = 0;
+        }
+        const gearLabels: Record<GearShift, string> = {
+          P: '🅿️ 已挂入 P 档（驻车）',
+          R: '🔄 已挂入 R 档（倒车）踩油门即可后退',
+          D: '▶️ 已挂入 D 档（前进）',
+        };
+        this.callbacks.onToast(gearLabels[this.gear], 'info');
+      }
+    }
+
+    // 4. 车门开锁 / 落锁操作（抖音爆款网约车模拟器灵魂交互！）
+    if (inp.toggleLockPressed) {
+      this.handleToggleDoorLock();
+    }
+
+    // 5. 如果正在播放 3D 乘客跑上/下车开关门动画，则锁定车体等待动画完成（约 1.55 秒）
+    if (this.boardingStatus === 'boarding_anim') {
+      this.signedSpeedKmh = 0;
+      this.brakingVisual = true;
+      this.boardingAnimTimer += dt;
+      const isPickupPhase = this.phase === 'to_pickup' || this.phase === 'to_carpool_pickup';
+
+      if (isPickupPhase) {
+        // 乘客从路边跑向车门 -> 上车消失 -> 车门“砰”合上
+        this.passengerWalkProgress = Math.min(1, this.boardingAnimTimer / 0.95);
+        this.doorTargetOpen = this.boardingAnimTimer < 1.15 ? 1 : 0;
+      } else {
+        // 下车：车门打开 -> 乘客从车门走向路边挥手 -> 关门
+        this.passengerWalkProgress = Math.max(0, 1 - this.boardingAnimTimer / 1.05);
+        this.doorTargetOpen = this.boardingAnimTimer < 1.15 ? 1 : 0;
+      }
+
+      if (this.boardingAnimTimer >= 1.45) {
+        audioEngine.playDoorOpenClose(false);
+        this.doorTargetOpen = 0;
+        this.boardingStatus = 'driving';
+        this.completeCurrentPhase();
+      }
+
+      this.doorOpenAmount += (this.doorTargetOpen - this.doorOpenAmount) * Math.min(1, dt * 8);
+      this.updateTraffic(dt);
+      this.updateIntersectionsAndCameras(dt, this.playerWorldMeters);
+      this.updateEffects(dt);
+      this.emitHud();
+      return;
+    }
+
+    // 6. 氮气超车（仅 D 档生效）
+    const wantsNitro =
+      inp.nitro && this.gear === 'D' && this.nitroCharge > 8 && (hasNitroGear || this.stats.car.tier === 'supercar');
     if (wantsNitro) {
       this.nitroActive = true;
       this.nitroCharge = Math.max(0, this.nitroCharge - dt * 36);
     } else {
       this.nitroActive = false;
-      const regenRate = hasNitroGear ? 16 : 8;
-      this.nitroCharge = Math.min(100, this.nitroCharge + dt * regenRate);
+      this.nitroCharge = Math.min(100, this.nitroCharge + dt * (hasNitroGear ? 16 : 8));
     }
 
-    // 2. 纵向油门 / 刹车 / 智能舒适巡航物理
+    // 7. 真实纵向加减速物理（支持 P 档驻车、R 档倒车、D 档加速与柔和滑行）
+    const prevSpeed = this.signedSpeedKmh;
     const effectiveMaxSpeed = this.stats.maxSpeed * (this.nitroActive ? 1.24 : 1.0);
-    const cruiseTarget = Math.min(this.zone.speedLimit * 0.78, this.stats.maxSpeed * 0.65);
+    this.brakingVisual = inp.brake || this.gear === 'P';
 
-    // 接近停靠点时如果松开油门，智能降速更容易稳稳停靠
-    const distToTarget = this.phaseTargetY - this.playerWorldY;
-    const inApproachZone = distToTarget > -12 && distToTarget < 42;
-
-    if (inp.brake) {
-      const rainPenalty = isRain ? 0.76 + this.saveState.carUpgrades[this.saveState.currentCarId].tires * 0.04 : 1.0;
-      const decel = 96 * this.stats.braking * rainPenalty;
-      const prevSpeed = this.playerSpeedKmh;
-      this.playerSpeedKmh = Math.max(0, this.playerSpeedKmh - decel * dt);
-
-      // 高速急刹影响易晕车/易碎乘客舒适度并留胎印
-      if (prevSpeed > 68) {
-        this.applyComfortShake(dt * (this.order.passenger.trait === 'motion_sick' || this.order.passenger.trait === 'fragile' ? 16 : 6));
-        this.addSkidMarkPair(0.75);
+    if (this.gear === 'P') {
+      // 驻车档强锁定
+      this.signedSpeedKmh *= Math.exp(-16 * dt);
+      if (Math.abs(this.signedSpeedKmh) < 0.5) this.signedSpeedKmh = 0;
+      if (inp.gas) {
+        // 贴心人性化：若玩家在 P 档猛踩油门且乘客已上车，提示挂 D 档
+        if (this.lockReminderTimer <= 0) {
+          this.lockReminderTimer = 2.0;
+          this.callbacks.onToast('🅿️ 当前在驻车 P 档！请先点击【D 档】再踩油门发车！', 'warn');
+        }
+      }
+    } else if (inp.brake) {
+      const rainPenalty = isRain ? 0.78 + this.saveState.carUpgrades[this.saveState.currentCarId].tires * 0.04 : 1.0;
+      const decel = 92 * this.stats.braking * rainPenalty;
+      if (this.signedSpeedKmh > 0) {
+        this.signedSpeedKmh = Math.max(0, this.signedSpeedKmh - decel * dt);
+      } else if (this.signedSpeedKmh < 0) {
+        this.signedSpeedKmh = Math.min(0, this.signedSpeedKmh + decel * dt);
+      }
+      if (Math.abs(prevSpeed) > 66) {
+        this.comfort = Math.max(
+          0,
+          this.comfort - dt * (this.order.passenger.trait === 'motion_sick' || this.order.passenger.trait === 'fragile' ? 15 : 5)
+        );
         if (this.tireSoundCooldown <= 0) {
           audioEngine.playTireScreech();
           this.tireSoundCooldown = 0.55;
         }
       }
-    } else if (inp.gas || this.nitroActive) {
-      const accel = (46 * this.stats.acceleration) * (this.nitroActive ? 1.75 : 1.0);
-      this.playerSpeedKmh = Math.min(effectiveMaxSpeed, this.playerSpeedKmh + accel * dt);
-    } else {
-      // 手机端单手丝滑巡航：未踩踏板时温和趋向舒适巡航速度（临近停靠区则自然滑行减速）
-      const target = inApproachZone ? Math.min(this.playerSpeedKmh, 28) : cruiseTarget;
-      const diff = target - this.playerSpeedKmh;
-      this.playerSpeedKmh += diff * Math.min(1, dt * (inApproachZone ? 1.8 : 1.35));
+    } else if (this.gear === 'D') {
+      if (inp.gas || this.nitroActive) {
+        const accel = 44 * this.stats.acceleration * (this.nitroActive ? 1.75 : 1.0);
+        this.signedSpeedKmh = Math.min(effectiveMaxSpeed, this.signedSpeedKmh + accel * dt);
+      } else {
+        // 真实自动挡缓慢滑行阻力（比 2D 更可控，靠近停靠区轻松刹停！）
+        const coastDrag = this.signedSpeedKmh > 18 ? 11.5 : 6.0;
+        this.signedSpeedKmh = Math.max(0, this.signedSpeedKmh - coastDrag * dt);
+      }
+    } else if (this.gear === 'R') {
+      // R 档真实倒车（最高倒车时速 28 km/h）
+      if (inp.gas) {
+        this.signedSpeedKmh = Math.max(-28, this.signedSpeedKmh - 26 * dt);
+      } else {
+        this.signedSpeedKmh = Math.min(0, this.signedSpeedKmh + 14 * dt);
+      }
     }
 
-    // 3. 横向丝滑转向（同时融合单指拖动与按键）
+    // 没锁车门就飙车的安全提醒！
+    if (!this.doorsLocked && Math.abs(this.signedSpeedKmh) > 42 && !this.unlockedDriveWarned && this.phase !== 'to_pickup') {
+      this.unlockedDriveWarned = true;
+      this.comfort = Math.max(0, this.comfort - 7);
+      this.callbacks.onToast('⚠️ 乘客惊呼：“师傅车门还没落锁呢！快按 🔒 锁门！”', 'warn');
+    }
+
+    // 车身俯仰（加速微微抬头，急刹明显点头，极具 3D 驾驶舱真实悬架感！）
+    const accelRate = (this.signedSpeedKmh - prevSpeed) / Math.max(0.01, dt);
+    const targetPitch = Math.max(-0.045, Math.min(0.05, accelRate * 0.00055));
+    this.playerPitch += (targetPitch - this.playerPitch) * Math.min(1, dt * 8);
+
+    // 8. 方向盘连续转向物理（R 档倒车转向方向反转，拟真！）
+    this.steerAngleRad += (inp.steerValue * 2.8 - this.steerAngleRad) * Math.min(1, dt * 14);
     const handlingFactor = this.stats.handling * (isRain ? 0.86 : 1.0);
-    const speedSteerScale = Math.max(0.32, Math.min(1.0, this.playerSpeedKmh / 24));
-    const prevX = this.playerX;
+    const absSpd = Math.abs(this.signedSpeedKmh);
+    const speedFactor = Math.min(1.0, absSpd / 20);
+    const reverseSign = this.signedSpeedKmh < -0.5 ? -1 : 1;
 
-    if (Math.abs(inp.dragDeltaNormalized) > 0.0001) {
-      // 相对拖动直接转化为丝滑目标横向冲量
-      const dragPx = inp.dragDeltaNormalized * this.roadWidth * (0.95 + handlingFactor * 0.14);
-      this.playerX += dragPx * (0.45 + 0.55 * speedSteerScale);
-      this.playerVx = (this.playerX - prevX) / Math.max(0.008, dt);
-    } else {
-      const targetVx = inp.steerAxis * 225 * handlingFactor * speedSteerScale;
-      const smooth = 1 - Math.exp(-13 * dt);
-      this.playerVx += (targetVx - this.playerVx) * smooth;
-      this.playerX += this.playerVx * dt;
-    }
+    const targetVx = inp.steerValue * 7.8 * handlingFactor * speedFactor * reverseSign;
+    this.playerVx += (targetVx - this.playerVx) * (1 - Math.exp(-11 * dt));
+    this.playerXMeters += this.playerVx * dt;
 
-    // 路面边界碰撞（刮护栏）
-    const minX = this.roadLeft + 20;
-    const maxX = this.roadLeft + this.roadWidth - 20;
-    if (this.playerX < minX) {
-      this.playerX = minX;
-      if (this.playerVx < -140 && this.playerSpeedKmh > 30) {
-        this.handleBarrierScrape();
-      }
+    // 护栏边界限位
+    const halfLimit = this.roadWidthMeters / 2 - 1.15;
+    if (this.playerXMeters < -halfLimit) {
+      this.playerXMeters = -halfLimit;
+      if (this.playerVx < -3.8 && absSpd > 28) this.handleBarrierScrape();
       this.playerVx = Math.max(0, this.playerVx * -0.2);
-    } else if (this.playerX > maxX) {
-      this.playerX = maxX;
-      if (this.playerVx > 140 && this.playerSpeedKmh > 30) {
-        this.handleBarrierScrape();
-      }
+    } else if (this.playerXMeters > halfLimit) {
+      this.playerXMeters = halfLimit;
+      if (this.playerVx > 3.8 && absSpd > 28) this.handleBarrierScrape();
       this.playerVx = Math.min(0, this.playerVx * -0.2);
     }
 
-    // 车身倾角物理反馈 & 急打方向漂移感
-    const targetYaw = Math.max(-0.28, Math.min(0.28, this.playerVx * 0.00115));
-    this.playerYaw += (targetYaw - this.playerYaw) * Math.min(1, dt * 14);
-    if (Math.abs(this.playerVx) > 250 && this.playerSpeedKmh > 55) {
-      this.addSkidMarkPair(0.5);
-      if (this.order.passenger.trait === 'motion_sick' || this.order.passenger.trait === 'fragile') {
-        this.applyComfortShake(dt * 12);
-      }
-    }
+    // 车身偏航角与过弯侧倾（3D 驾驶舱视觉灵魂！）
+    const targetYaw = Math.max(-0.22, Math.min(0.22, this.playerVx * 0.028));
+    this.playerYaw += (targetYaw - this.playerYaw) * Math.min(1, dt * 10);
+    const targetRoll = Math.max(-0.05, Math.min(0.05, -this.playerVx * 0.0065));
+    this.playerRoll += (targetRoll - this.playerRoll) * Math.min(1, dt * 9);
 
-    // 4. 推进世界里程
-    const prevWorldY = this.playerWorldY;
-    const speedMs = this.playerSpeedKmh / 3.6;
-    this.playerWorldY += speedMs * dt;
+    // 9. 推进世界里程
+    const prevWorldMeters = this.playerWorldMeters;
+    this.playerWorldMeters = Math.max(0, this.playerWorldMeters + (this.signedSpeedKmh / 3.6) * dt);
 
-    // 5. 鸣笛交互（催促前方龟速车变道 / 静音区罚款）
+    // 10. 鸣笛交互
     if (this.hornCooldown > 0) this.hornCooldown -= dt;
-    if (this.hornFlash > 0) this.hornFlash = Math.max(0, this.hornFlash - dt * 2.5);
+    if (this.lockReminderTimer > 0) this.lockReminderTimer -= dt;
+    if (this.knockReminderCooldown > 0) this.knockReminderCooldown -= dt;
     if (inp.hornPressed && this.hornCooldown <= 0) {
       this.triggerHorn();
     }
 
-    // 6. 引擎音效与粒子
-    audioEngine.updateEngine(this.playerSpeedKmh, this.stats.maxSpeed, this.nitroActive, this.stats.car.tier === 'electric');
-    if (this.nitroActive && Math.random() < 0.7) {
-      this.spawnParticle(this.playerX + (Math.random() - 0.5) * 14, PLAYER_SCREEN_Y + 34, (Math.random() - 0.5) * 20, 120, 4, '#38bdf8', 0.28);
-    }
+    // 11. 引擎音效与车门平滑开合
+    audioEngine.updateEngine(absSpd, this.stats.maxSpeed, this.nitroActive, this.stats.car.tier === 'electric');
+    this.doorOpenAmount += (this.doorTargetOpen - this.doorOpenAmount) * Math.min(1, dt * 8);
 
-    // 7. 计时器与超时判定
+    // 12. 倒计时、红绿灯/电子眼交规、NPC 车流、停靠解锁判定与奇遇
     this.updateTimersAndComfort(dt);
-
-    // 8. 红绿灯、电子眼与交规判定
-    this.updateIntersectionsAndCameras(dt, prevWorldY);
-
-    // 9. 更新 NPC 车流 AI、碰撞与惊险擦肩
+    this.updateIntersectionsAndCameras(dt, prevWorldMeters);
     this.updateTraffic(dt);
-
-    // 10. 停靠接客 / 送达 / 顺路拼单 / 路上趣事检测
-    this.checkMilestonesAndStops(dt, distToTarget);
-
-    // 11. 粒子/震动/飘字衰减
+    this.checkMilestonesAndBoarding(dt);
     this.updateEffects(dt);
 
-    // 12. 节流刷新 DOM HUD（约 15Hz，避免每帧重排 DOM）
+    // 13. 节流推送 HUD
     this.hudEmitAccum += dt;
     if (this.hudEmitAccum >= 0.065) {
       this.hudEmitAccum = 0;
@@ -457,347 +561,73 @@ export class DrivingEngine {
     }
   }
 
-  private triggerHorn(): void {
-    this.hornCooldown = 0.7;
-    this.hornFlash = 1.0;
-    audioEngine.playHorn();
+  /** 处理玩家点击「🔓 开锁 / 🔒 锁门」按钮 */
+  private handleToggleDoorLock(): void {
+    const absSpd = Math.abs(this.signedSpeedKmh);
+    const dist = this.phaseTargetMeters - this.playerWorldMeters;
+    const inStopZone = Math.abs(dist) <= 15;
 
-    // 检查是否身处禁止鸣笛区域
-    const inQuiet = this.isInQuietZone(this.playerWorldY);
-    if (inQuiet) {
-      const rec = createPenaltyRecord('horn_quiet', this.saveState.ownedGears);
-      this.penalties.push(rec);
-      audioEngine.playFineAlert();
-      this.comfort = Math.max(0, this.comfort - 8);
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 45, `🔇 禁鸣区违章 -¥${rec.fine}`, '#f87171', 1.1);
-      this.callbacks.onToast('医院/学校路段禁止鸣笛！罚款已记录', 'danger');
-      return;
-    }
-
-    // 社恐乘客讨厌频繁乱按喇叭
-    if (this.order.passenger.trait === 'silent') {
-      this.comfort = Math.max(0, this.comfort - 5);
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 45, '🎧 乘客皱眉：别按喇叭啦', '#fbbf24', 0.95);
-    }
-
-    // 让正前方 55m 内的慢车主动打转向灯让路！
-    let yielded = false;
-    for (const npc of this.traffic) {
-      const dy = npc.worldY - this.playerWorldY;
-      const dx = Math.abs(npc.x - this.playerX);
-      if (dy > 4 && dy < 56 && dx < this.laneWidth * 0.72 && npc.laneChangeCooldown <= 0) {
-        const curLane = this.getNearestLaneIndex(npc.x);
-        const candidates = [curLane - 1, curLane + 1].filter((l) => l >= 0 && l < this.zone.lanes);
-        for (const cand of candidates) {
-          if (this.isLaneClearForNpc(cand, npc.worldY, npc.id)) {
-            npc.targetLane = cand;
-            npc.turnSignal = cand < curLane ? -1 : 1;
-            npc.laneChangeCooldown = 3.0;
-            npc.honkedReactTimer = 1.2;
-            yielded = true;
-            break;
-          }
-        }
+    if (this.doorsLocked) {
+      // 准备解锁车门
+      if (absSpd > 10) {
+        this.callbacks.onToast('⚠️ 车速太快！请先踩刹车停稳再解锁车门！', 'warn');
+        return;
       }
-    }
-    if (yielded) {
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 46, '📯 嘀嘀！前车礼让变道', '#38bdf8', 1.0);
-    }
-  }
+      this.doorsLocked = false;
+      this.unlockedDriveWarned = false;
+      audioEngine.playDoorLock(false);
 
-  private updateTimersAndComfort(dt: number): void {
-    this.timeRemaining -= dt;
-
-    // 堵车低速时轻微降低耐心（装有相声电台减少 35% 流失）
-    if (this.playerSpeedKmh < 12 && this.phase !== 'to_pickup') {
-      const radioMult = this.saveState.ownedGears.includes('hifi_radio') ? 0.65 : 1.0;
-      const traitMult = this.order.passenger.trait === 'rush' ? 2.1 : this.order.passenger.trait === 'talkative' ? 0.45 : 1.0;
-      this.comfort = Math.max(0, this.comfort - dt * 1.1 * radioMult * traitMult);
-    }
-
-    if (this.timeRemaining <= 0) {
-      if (this.phase === 'to_pickup') {
-        if (!this.latePenaltyAppliedPickup) {
-          this.latePenaltyAppliedPickup = true;
-          const rec = createPenaltyRecord('pickup_late', this.saveState.ownedGears);
-          this.penalties.push(rec);
-          audioEngine.playFineAlert();
-          this.comfort = Math.max(0, this.comfort - 18);
-          this.callbacks.onToast(`⏰ 接驾等待超时！赔付违约金 ¥${rec.fine}，快加速赶到！`, 'danger');
-          this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 52, `⏰ 接驾超时 -¥${rec.fine}`, '#f87171', 1.15);
-        }
-        this.pickupLateFailTimer += dt;
-        // 超过宽限 11 秒还没接到，乘客气走取消订单
-        if (this.pickupLateFailTimer >= 11) {
-          this.finishTrip(false, '接驾超时太久，乘客取消了顺风车订单');
-        }
-      } else if (!this.latePenaltyAppliedDropoff) {
-        this.latePenaltyAppliedDropoff = true;
-        const rec = createPenaltyRecord('dropoff_late', this.saveState.ownedGears);
-        this.penalties.push(rec);
-        audioEngine.playFineAlert();
-        this.comfort = Math.max(0, this.comfort - 20);
-        this.callbacks.onToast(`⏰ 送达已超时！扣除延误费 ¥${rec.fine}，尽快送达！`, 'danger');
-        this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 52, `⏰ 送达超时 -¥${rec.fine}`, '#f87171', 1.15);
-      }
-    }
-  }
-
-  private updateIntersectionsAndCameras(dt: number, prevWorldY: number): void {
-    // 红绿灯更新 + 闯红灯判定
-    for (const inter of this.intersections) {
-      const ph = evaluateTrafficLightPhase(this.timeSec, inter.id * 5.7);
-      inter.state = ph.state;
-      inter.countdown = ph.countdown;
-
-      // 玩家跨越停止线（由小于变为大于）
-      if (!inter.triggeredFine && prevWorldY <= inter.worldY && this.playerWorldY > inter.worldY) {
-        if (inter.state === 'red') {
-          inter.triggeredFine = true;
-          const rec = createPenaltyRecord('red_light', this.saveState.ownedGears);
-          this.penalties.push(rec);
-          this.cameraFlashAlpha = 0.95;
-          this.addTrauma(0.32);
-          audioEngine.playFineAlert();
-          this.comfort = Math.max(0, this.comfort - (this.order.passenger.trait === 'cop_undercover' ? 35 : 18));
-          this.spawnFloatingText(
-            this.playerX,
-            PLAYER_SCREEN_Y - 55,
-            `🚦 闯红灯抓拍 -¥${rec.fine} / -${rec.licensePoints}分`,
-            '#f87171',
-            1.2
-          );
-          this.callbacks.onToast(`咔嚓！闯红灯被高清抓拍：罚款 ¥${rec.fine}，扣 ${rec.licensePoints} 分！`, 'danger');
-        }
-      }
-    }
-
-    // 电子眼测速判定 + 电子狗提前 320m 提醒
-    const hasRadar = this.saveState.ownedGears.includes('radar_detector');
-    for (const cam of this.cameras) {
-      if (cam.flashAlpha > 0) cam.flashAlpha = Math.max(0, cam.flashAlpha - dt * 2.8);
-
-      const distAhead = cam.worldY - this.playerWorldY;
-      if (hasRadar && distAhead > 10 && distAhead < 320 && !this.radarWarnedIds.has(cam.id)) {
-        this.radarWarnedIds.add(cam.id);
-        audioEngine.playRadarBeep();
-        this.callbacks.onToast(`📡 电子狗预警：前方 ${Math.round(distAhead)}m 测速抓拍（限速 ${this.zone.speedLimit}）`, 'warn');
-      }
-
-      if (!cam.triggered && prevWorldY <= cam.worldY && this.playerWorldY > cam.worldY) {
-        cam.triggered = true;
-        // 5km/h 宽容余量
-        if (this.playerSpeedKmh > this.zone.speedLimit + 5) {
-          cam.flashAlpha = 1.0;
-          this.cameraFlashAlpha = 0.85;
-          const rec = createPenaltyRecord('speeding', this.saveState.ownedGears);
-          this.penalties.push(rec);
-          audioEngine.playFineAlert();
-          this.comfort = Math.max(0, this.comfort - 10);
-          this.spawnFloatingText(
-            this.playerX,
-            PLAYER_SCREEN_Y - 50,
-            `📸 超速 ${Math.round(this.playerSpeedKmh)}km/h -¥${rec.fine}`,
-            '#fb923c',
-            1.15
-          );
-          this.callbacks.onToast(`咔嚓！电子眼拍到超速，罚款 ¥${rec.fine}、扣 ${rec.licensePoints} 分！`, 'danger');
-        }
-      }
-    }
-  }
-
-  private updateTraffic(dt: number): void {
-    const profile = getTrafficProfile(this.zone.id, this.period.id);
-
-    // 1. 按时段车流密度动态刷车
-    this.spawnTimer -= dt;
-    if (this.spawnTimer <= 0 && this.traffic.length < profile.maxActiveCars) {
-      this.spawnTimer = profile.spawnIntervalSec * (0.7 + Math.random() * 0.65);
-      this.spawnOneTrafficCar();
-    }
-
-    // 2. 更新每辆 NPC 车辆位置与智能避障/等红灯
-    const keep: InternalTraffic[] = [];
-    for (const npc of this.traffic) {
-      if (npc.laneChangeCooldown > 0) npc.laneChangeCooldown -= dt;
-      if (npc.hitCooldown > 0) npc.hitCooldown -= dt;
-      if (npc.honkedReactTimer > 0) npc.honkedReactTimer -= dt;
-
-      let desiredSpeedMs = npc.spec.baseSpeedKmh / 3.6;
-      npc.braking = false;
-
-      // 遇红灯提前在停止线前乖乖排队停下
-      for (const inter of this.intersections) {
-        const d = inter.worldY - npc.worldY;
-        if (d > 2 && d < 32 && (inter.state === 'red' || inter.state === 'yellow')) {
-          desiredSpeedMs = Math.min(desiredSpeedMs, Math.max(0, (d - 4) * 0.55));
-          npc.braking = true;
-        }
-      }
-
-      // 遇同车道前车保持车距不穿模
-      for (const other of this.traffic) {
-        if (other.id === npc.id) continue;
-        if (Math.abs(other.x - npc.x) < 28) {
-          const gap = other.worldY - npc.worldY;
-          if (gap > 0 && gap < 14) {
-            desiredSpeedMs = Math.min(desiredSpeedMs, Math.max(0, other.speedMs * 0.85));
-            npc.braking = true;
-          }
-        }
-      }
-
-      // 高峰期路怒司机偶尔突然变道（先打转向灯给玩家反应！）
-      if (
-        npc.laneChangeCooldown <= 0 &&
-        npc.worldY > this.playerWorldY + 20 &&
-        npc.worldY < this.playerWorldY + 75 &&
-        Math.random() < profile.aggressiveLaneChangeRate * dt * 0.4
-      ) {
-        const curLane = this.getNearestLaneIndex(npc.x);
-        const dir = Math.random() < 0.5 ? -1 : 1;
-        const target = curLane + dir;
-        if (target >= 0 && target < this.zone.lanes && this.isLaneClearForNpc(target, npc.worldY, npc.id)) {
-          npc.targetLane = target;
-          npc.turnSignal = dir as -1 | 1;
-          npc.laneChangeCooldown = 4.5;
-        }
-      }
-
-      npc.speedMs += (desiredSpeedMs - npc.speedMs) * Math.min(1, dt * 4.2);
-      npc.worldY += npc.speedMs * dt;
-
-      // 平滑横向变道
-      const targetX = this.getLaneCenterX(npc.targetLane);
-      const dx = targetX - npc.x;
-      if (Math.abs(dx) > 1.2) {
-        const step = Math.sign(dx) * Math.min(Math.abs(dx), 92 * dt);
-        npc.x += step;
-        npc.yaw = Math.sign(dx) * 0.14;
+      // 若正停在发光接送区，立刻触发 3D 开门 + 乘客小跑上下车动画！
+      if (inStopZone) {
+        this.beginBoardingSequence();
       } else {
-        npc.x = targetX;
-        npc.yaw *= 0.8;
-        if (npc.honkedReactTimer <= 0) npc.turnSignal = 0;
+        this.callbacks.onToast('🔓 中控车门已解锁（到达蓝/绿光柱停稳即可上下客）', 'info');
       }
-
-      // 碰撞与惊险擦肩（Near Miss）检测
-      const relScreenY = PLAYER_SCREEN_Y - (npc.worldY - this.playerWorldY) * PIXELS_PER_METER;
-      const distX = Math.abs(npc.x - this.playerX);
-      const distY = Math.abs(relScreenY - PLAYER_SCREEN_Y);
-      const hitW = (npc.spec.width + 30) * 0.45;
-      const hitH = (npc.spec.length + 58) * 0.44;
-
-      if (distX < hitW && distY < hitH && npc.hitCooldown <= 0) {
-        npc.hitCooldown = 1.1;
-        this.handleVehicleCollision(npc);
-      } else if (
-        !npc.nearMissed &&
-        this.playerSpeedKmh > 62 &&
-        distX < hitW + 20 &&
-        distY < hitH + 8 &&
-        npc.worldY < this.playerWorldY - 1
-      ) {
-        npc.nearMissed = true;
-        this.handleNearMiss(npc);
-      }
-
-      // 离开视距后回收
-      if (npc.worldY > this.playerWorldY - 35 && npc.worldY < this.playerWorldY + 135) {
-        keep.push(npc);
+    } else {
+      // 准备落锁车门
+      this.doorsLocked = true;
+      this.doorTargetOpen = 0;
+      audioEngine.playDoorLock(true);
+      if (this.boardingStatus === 'need_lock_hint') {
+        this.boardingStatus = 'driving';
+        this.comfort = Math.min(100, this.comfort + 4);
+        this.callbacks.onToast('🔒 车门已安全落锁！乘客赞赏你的细致规范 (+4 满意度)', 'good');
+      } else {
+        this.callbacks.onToast('🔒 车门已落锁，安全出发！', 'info');
       }
     }
-    this.traffic = keep;
+    this.emitHud();
   }
 
-  private handleVehicleCollision(npc: InternalTraffic): void {
-    const type: PenaltyRecord['type'] = npc.spec.isLuxury
-      ? 'crash_luxury'
-      : npc.spec.isEbike
-      ? 'crash_ebike'
-      : 'crash_normal';
+  /** 启动 3D 乘客跑上车 / 跑下车的仪式感动画 */
+  private beginBoardingSequence(): void {
+    this.boardingStatus = 'boarding_anim';
+    this.boardingAnimTimer = 0;
+    this.doorTargetOpen = 1;
+    audioEngine.playDoorOpenClose(true);
 
-    const rec = createPenaltyRecord(type, this.saveState.ownedGears);
-    this.penalties.push(rec);
-
-    // 车辆耐久扣除（防撞杠减免车损）
-    const baseDmg = npc.spec.kind === 'truck' ? 26 : npc.spec.isEbike ? 12 : 18;
-    const realDmg = Math.max(5, Math.round(baseDmg * (1 - this.stats.damageReduction)));
-    this.durability = Math.max(0, this.durability - realDmg);
-    this.comfort = Math.max(0, this.comfort - (this.order.passenger.trait === 'fragile' ? 34 : 22));
-
-    // 物理回弹与减速 + Game Feel（Hit-stop + 震动 + 火花粒子）
-    const pushDir = this.playerX >= npc.x ? 1 : -1;
-    this.playerVx = pushDir * 165;
-    this.playerSpeedKmh = Math.max(15, this.playerSpeedKmh * 0.48);
-    this.hitStopTimer = npc.spec.isLuxury ? 0.09 : 0.055;
-    this.addTrauma(npc.spec.isLuxury ? 0.85 : 0.55);
-    this.damageFlashAlpha = 1.0;
-    audioEngine.playCrash(true);
-
-    // 爆出碰撞火花粒子
-    const midX = (this.playerX + npc.x) / 2;
-    for (let i = 0; i < 18; i++) {
-      const angle = Math.random() * Math.PI * 2;
-      const spd = 60 + Math.random() * 160;
-      this.spawnParticle(
-        midX,
-        PLAYER_SCREEN_Y - 12,
-        Math.cos(angle) * spd,
-        Math.sin(angle) * spd,
-        2.5 + Math.random() * 3,
-        i % 2 === 0 ? '#fde047' : '#fb923c',
-        0.45
+    // 停稳前贴心挂入 P 档有额外规范加分
+    if (this.gear === 'P') {
+      this.comfort = Math.min(100, this.comfort + 6);
+      this.callbacks.onToast('🅿️ 规范挂 P 档停稳开门！乘客好感 +6！', 'good');
+    } else {
+      const isPickup = this.phase === 'to_pickup' || this.phase === 'to_carpool_pickup';
+      this.callbacks.onToast(
+        isPickup ? '🚪 车门已开！乘客正跑上车…' : '🚪 车门已开！乘客正在安全下车…',
+        'good'
       );
     }
-
-    const msg = npc.spec.isLuxury
-      ? `💥 惨撞天价豪车！定损赔付 -¥${rec.fine}`
-      : `💥 撞到${npc.spec.name}！赔偿 -¥${rec.fine}`;
-    this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 58, msg, '#f87171', npc.spec.isLuxury ? 1.25 : 1.1);
-    this.callbacks.onToast(`${rec.label}：扣除 ¥${rec.fine}`, 'danger');
-
-    // 车辆耐久归零直接抛锚拖车
-    if (this.durability <= 0) {
-      this.finishTrip(false, '车辆严重撞毁抛锚，被迫呼叫拖车救援');
-    }
   }
 
-  private handleBarrierScrape(): void {
-    const rec = createPenaltyRecord('crash_barrier', this.saveState.ownedGears);
-    this.penalties.push(rec);
-    const dmg = Math.max(4, Math.round(9 * (1 - this.stats.damageReduction)));
-    this.durability = Math.max(0, this.durability - dmg);
-    this.comfort = Math.max(0, this.comfort - 8);
-    this.addTrauma(0.28);
-    this.damageFlashAlpha = 0.55;
-    audioEngine.playCrash(false);
-    this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 40, `刮蹭护栏 -¥${rec.fine}`, '#fb923c', 1.0);
-    if (this.durability <= 0) {
-      this.finishTrip(false, '车身损毁抛锚，无法继续行驶');
-    }
-  }
+  private checkMilestonesAndBoarding(dt: number): void {
+    const dist = this.phaseTargetMeters - this.playerWorldMeters;
+    const absSpd = Math.abs(this.signedSpeedKmh);
 
-  private handleNearMiss(npc: InternalTraffic): void {
-    this.nearMissCount += 1;
-    this.nitroCharge = Math.min(100, this.nitroCharge + 14);
-    audioEngine.playNearMiss();
-
-    if (this.order.passenger.trait === 'motion_sick' || this.order.passenger.trait === 'fragile') {
-      this.comfort = Math.max(0, this.comfort - 8);
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 46, '😱 太贴近了！乘客尖叫', '#fbbf24', 1.0);
-    } else {
-      this.eventTipBonus += 12;
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 46, '⚡ 惊险擦肩 +¥12小费!', '#38bdf8', 1.05);
-    }
-  }
-
-  private checkMilestonesAndStops(dt: number, distToTarget: number): void {
-    // 1. 检查是否触发路上爆笑趣事（仅在载客中且离停靠点超过 80m 时触发）
+    // 1. 检查路上爆笑趣事事件
     if (
       (this.phase === 'carrying' || this.phase === 'carrying_carpool') &&
-      this.playerWorldY >= this.nextEventWorldY &&
-      distToTarget > 80 &&
+      this.playerWorldMeters >= this.nextEventWorldMeters &&
+      dist > 70 &&
       this.eventsTriggered < 2
     ) {
       const ev = pickRoadEvent({
@@ -806,7 +636,7 @@ export class DrivingEngine {
         trait: this.order.passenger.trait,
         usedEventIds: this.usedEventIds,
       });
-      this.nextEventWorldY = this.playerWorldY + 520 + Math.random() * 280;
+      this.nextEventWorldMeters = this.playerWorldMeters + 400 + Math.random() * 200;
       if (ev) {
         this.usedEventIds.add(ev.id);
         this.eventsTriggered += 1;
@@ -817,13 +647,13 @@ export class DrivingEngine {
       }
     }
 
-    // 2. 检查是否弹出“顺路拼单”邀约（主乘客上车后 22% 路程处，按一定随机概率触发）
+    // 2. 检查途中“顺路拼单”弹窗
     if (
       this.phase === 'carrying' &&
       this.order.canCarpool &&
       !this.carpoolOfferTriggered &&
-      this.playerWorldY > this.order.pickupDistance + this.order.tripDistance * 0.22 &&
-      distToTarget > 320
+      this.playerWorldMeters > this.phaseStartMeters + (this.mainDropoffMeters - this.phaseStartMeters) * 0.25 &&
+      dist > 230
     ) {
       this.carpoolOfferTriggered = true;
       if (Math.random() < 0.62) {
@@ -835,78 +665,363 @@ export class DrivingEngine {
       }
     }
 
-    // 3. 停靠上车/下车判定：进入 [-16m, +16m] 泊位区间且速度 <= 36km/h 即丝滑完成停靠；冲过头 -22m 自动补救触发急刹扣少许舒适度，绝不卡死
-    const inStopWindow = Math.abs(distToTarget) <= 16;
-    if (inStopWindow) {
-      if (this.playerSpeedKmh <= 36) {
-        this.stopHoldTimer += dt;
-        // 磁吸温柔减速
-        this.playerSpeedKmh = Math.max(0, this.playerSpeedKmh - 50 * dt);
-        if (this.stopHoldTimer >= 0.42 || this.playerSpeedKmh < 8) {
-          this.stopHoldTimer = 0;
-          this.completeCurrentPhase(false);
+    // 3. 进站停靠 + 解锁开门上下客判定！
+    const inStopZone = Math.abs(dist) <= 15;
+    if (inStopZone) {
+      if (absSpd > 8) {
+        this.boardingStatus = 'need_stop';
+      } else if (this.doorsLocked) {
+        this.boardingStatus = 'need_unlock';
+        // 乘客在车窗外敲玻璃提醒解锁！
+        if (this.knockReminderCooldown <= 0) {
+          this.knockReminderCooldown = 3.2;
+          audioEngine.playPassengerKnock();
+          const isPickup = this.phase === 'to_pickup' || this.phase === 'to_carpool_pickup';
+          this.callbacks.onToast(
+            isPickup
+              ? `✊ ${this.order.passenger.avatar} 敲敲车窗：“师傅门锁着呢，快按 🔓 解锁开门呀！”`
+              : `✊ 乘客提醒：“师傅到啦！请按 🔓 解锁车门放我下车~”`,
+            'warn'
+          );
         }
+      } else {
+        // 车停稳且门已解锁，直接触发 3D 上下客动画！
+        this.beginBoardingSequence();
       }
-    } else if (distToTarget < -20) {
-      // 玩家车速太猛冲过了站点，自动倒车停靠并小扣舒适度，防止错失死循环
-      this.stopHoldTimer = 0;
-      this.comfort = Math.max(0, this.comfort - 8);
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 50, '冲过站了！赶紧倒回停靠', '#fbbf24', 1.0);
-      this.completeCurrentPhase(true);
-    } else {
-      this.stopHoldTimer = 0;
+    } else if (dist < -16) {
+      // 冲过站台提示：可以挂 R 档真实倒车回到光柱！
+      this.boardingStatus = 'need_stop';
+      if (this.lockReminderTimer <= 0) {
+        this.lockReminderTimer = 2.6;
+        this.callbacks.onToast('🔄 冲过站台了！踩刹车停稳，挂【R 倒车档】倒回发光区吧！', 'warn');
+      }
+    } else if (this.boardingStatus !== 'need_lock_hint') {
+      this.boardingStatus = 'driving';
     }
   }
 
-  private completeCurrentPhase(overshot: boolean): void {
+  private completeCurrentPhase(): void {
     audioEngine.playCashRegister();
 
     if (this.phase === 'to_pickup') {
-      // 接到主乘客！
       this.phase = 'carrying';
-      this.phaseStartY = this.playerWorldY;
-      this.phaseTargetY = this.mainDropoffY;
-      this.timeRemaining = this.order.tripTimeLimit;
-      this.spawnFloatingText(
-        this.playerX,
-        PLAYER_SCREEN_Y - 60,
-        overshot ? `${this.order.passenger.avatar} 跑着上车了` : `${this.order.passenger.avatar} 丝滑接驾成功!`,
-        '#38bdf8',
-        1.15
+      this.phaseStartMeters = this.playerWorldMeters;
+      this.phaseTargetMeters = this.mainDropoffMeters;
+      this.timeRemaining = this.order.tripTimeLimit + 10;
+      this.boardingStatus = 'need_lock_hint';
+      this.passengerWalkProgress = 1;
+      this.callbacks.onToast(
+        `${this.order.passenger.avatar}${this.order.passenger.name}已上车：“${this.order.passenger.greeting}” 记得按 🔒 锁门挂 D 档出发！`,
+        'good'
       );
-      this.callbacks.onToast(`${this.order.passenger.avatar}${this.order.passenger.name}：“${this.order.passenger.greeting}”`, 'good');
       return;
     }
 
     if (this.phase === 'to_carpool_pickup' && this.activeCarpool) {
       this.carpoolPickedUp = true;
       this.phase = 'carrying_carpool';
-      this.phaseStartY = this.playerWorldY;
-      // 拼单乘客先在半路下车，再送主乘客去终点
-      this.phaseTargetY = Math.min(this.mainDropoffY - 220, this.playerWorldY + Math.max(260, this.activeCarpool.extraDistance));
-      this.spawnFloatingText(this.playerX, PLAYER_SCREEN_Y - 60, `${this.activeCarpool.passenger.avatar} 拼友已上车！`, '#38bdf8', 1.1);
-      this.callbacks.onToast(`拼友 ${this.activeCarpool.passenger.name} 上车！双倍赚钱开启！`, 'good');
+      this.phaseStartMeters = this.playerWorldMeters;
+      this.phaseTargetMeters = Math.min(
+        this.mainDropoffMeters - 170,
+        this.playerWorldMeters + Math.max(210, Math.round(this.activeCarpool.extraDistance * 0.72))
+      );
+      this.boardingStatus = 'need_lock_hint';
+      this.callbacks.onToast(`拼友 ${this.activeCarpool.passenger.name} 上车落座！锁门挂 D 档双倍赚钱！`, 'good');
       return;
     }
 
     if (this.phase === 'carrying_carpool' && this.activeCarpool) {
       this.carpoolCompleted = true;
       this.phase = 'carrying';
-      this.phaseStartY = this.playerWorldY;
-      this.phaseTargetY = this.mainDropoffY;
-      this.spawnFloatingText(
-        this.playerX,
-        PLAYER_SCREEN_Y - 60,
-        `拼单送达 +¥${this.activeCarpool.bonusFare}!`,
-        '#4ade80',
-        1.2
-      );
-      this.callbacks.onToast(`顺路拼单已顺利送达！锁定 +¥${this.activeCarpool.bonusFare}，继续冲向主终点！`, 'good');
+      this.phaseStartMeters = this.playerWorldMeters;
+      this.phaseTargetMeters = this.mainDropoffMeters;
+      this.boardingStatus = 'need_lock_hint';
+      this.callbacks.onToast(`拼单送达 +¥${this.activeCarpool.bonusFare}！锁好门继续送主乘客至终点！`, 'good');
       return;
     }
 
-    // 主乘客抵达终点，圆满结算！
     this.finishTrip(true);
+  }
+
+  private triggerHorn(): void {
+    this.hornCooldown = 0.7;
+    audioEngine.playHorn();
+
+    if (this.isInQuietZone(this.playerWorldMeters)) {
+      const rec = createPenaltyRecord('horn_quiet', this.saveState.ownedGears);
+      this.penalties.push(rec);
+      audioEngine.playFineAlert();
+      this.comfort = Math.max(0, this.comfort - 8);
+      this.callbacks.onToast(`🔇 医院/学校禁鸣区按喇叭！罚款 -¥${rec.fine}`, 'danger');
+      return;
+    }
+
+    if (this.order.passenger.trait === 'silent') {
+      this.comfort = Math.max(0, this.comfort - 5);
+    }
+
+    let yielded = false;
+    for (const npc of this.traffic) {
+      const dy = npc.worldMeters - this.playerWorldMeters;
+      const dx = Math.abs(npc.xMeters - this.playerXMeters);
+      if (dy > 4 && dy < 55 && dx < LANE_WIDTH_METERS * 0.75 && npc.laneChangeCooldown <= 0) {
+        const curLane = this.getNearestLaneIndex(npc.xMeters);
+        const candidates = [curLane - 1, curLane + 1].filter((l) => l >= 0 && l < this.zone.lanes);
+        for (const cand of candidates) {
+          if (this.isLaneClearForNpc(cand, npc.worldMeters, npc.id)) {
+            npc.targetLane = cand;
+            npc.turnSignal = cand < curLane ? -1 : 1;
+            npc.laneChangeCooldown = 3.0;
+            npc.honkedReactTimer = 1.3;
+            yielded = true;
+            break;
+          }
+        }
+      }
+    }
+    if (yielded) {
+      this.callbacks.onToast('📯 嘀嘀！前方慢车打转向灯为你让道！', 'info');
+    }
+  }
+
+  private updateTimersAndComfort(dt: number): void {
+    this.timeRemaining -= dt;
+    if (Math.abs(this.signedSpeedKmh) < 8 && this.phase !== 'to_pickup' && this.boardingStatus === 'driving') {
+      const radioMult = this.saveState.ownedGears.includes('hifi_radio') ? 0.65 : 1.0;
+      const traitMult = this.order.passenger.trait === 'rush' ? 1.8 : this.order.passenger.trait === 'talkative' ? 0.45 : 1.0;
+      this.comfort = Math.max(0, this.comfort - dt * 0.85 * radioMult * traitMult);
+    }
+
+    if (this.timeRemaining <= 0) {
+      if (this.phase === 'to_pickup') {
+        if (!this.latePenaltyAppliedPickup) {
+          this.latePenaltyAppliedPickup = true;
+          const rec = createPenaltyRecord('pickup_late', this.saveState.ownedGears);
+          this.penalties.push(rec);
+          audioEngine.playFineAlert();
+          this.comfort = Math.max(0, this.comfort - 18);
+          this.callbacks.onToast(`⏰ 接驾等待超时！扣违约金 ¥${rec.fine}，快赶到解锁接人！`, 'danger');
+        }
+        this.pickupLateFailTimer += dt;
+        if (this.pickupLateFailTimer >= 14) {
+          this.finishTrip(false, '接驾等待超时太久，乘客取消了顺风车订单');
+        }
+      } else if (!this.latePenaltyAppliedDropoff) {
+        this.latePenaltyAppliedDropoff = true;
+        const rec = createPenaltyRecord('dropoff_late', this.saveState.ownedGears);
+        this.penalties.push(rec);
+        audioEngine.playFineAlert();
+        this.comfort = Math.max(0, this.comfort - 20);
+        this.callbacks.onToast(`⏰ 送达超时！扣延误费 ¥${rec.fine}，尽快送达！`, 'danger');
+      }
+    }
+  }
+
+  private updateIntersectionsAndCameras(dt: number, prevWorldMeters: number): void {
+    for (const inter of this.intersections) {
+      const ph = evaluateTrafficLightPhase(this.timeSec, inter.id * 5.7);
+      inter.state = ph.state;
+      inter.countdown = ph.countdown;
+
+      if (!inter.triggeredFine && prevWorldMeters <= inter.worldMeters && this.playerWorldMeters > inter.worldMeters) {
+        if (inter.state === 'red') {
+          inter.triggeredFine = true;
+          const rec = createPenaltyRecord('red_light', this.saveState.ownedGears);
+          this.penalties.push(rec);
+          this.cameraFlashAlpha = 0.95;
+          this.addTrauma(0.35);
+          audioEngine.playFineAlert();
+          this.comfort = Math.max(0, this.comfort - (this.order.passenger.trait === 'cop_undercover' ? 35 : 18));
+          this.callbacks.onToast(`🚦 咔嚓！闯红灯高清抓拍：罚款 ¥${rec.fine}，驾照扣 ${rec.licensePoints} 分！`, 'danger');
+        }
+      }
+    }
+
+    const hasRadar = this.saveState.ownedGears.includes('radar_detector');
+    for (const cam of this.cameras) {
+      if (cam.flashAlpha > 0) cam.flashAlpha = Math.max(0, cam.flashAlpha - dt * 2.5);
+      const distAhead = cam.worldMeters - this.playerWorldMeters;
+      if (hasRadar && distAhead > 10 && distAhead < 260 && !this.radarWarnedIds.has(cam.id)) {
+        this.radarWarnedIds.add(cam.id);
+        audioEngine.playRadarBeep();
+        this.callbacks.onToast(`📡 电子狗预警：前方 ${Math.round(distAhead)}m 测速抓拍（限速 ${this.zone.speedLimit}）`, 'warn');
+      }
+
+      if (!cam.triggered && prevWorldMeters <= cam.worldMeters && this.playerWorldMeters > cam.worldMeters) {
+        cam.triggered = true;
+        if (Math.abs(this.signedSpeedKmh) > this.zone.speedLimit + 5) {
+          cam.flashAlpha = 1.0;
+          this.cameraFlashAlpha = 0.85;
+          const rec = createPenaltyRecord('speeding', this.saveState.ownedGears);
+          this.penalties.push(rec);
+          audioEngine.playFineAlert();
+          this.comfort = Math.max(0, this.comfort - 10);
+          this.callbacks.onToast(`📸 电子眼超速抓拍！罚款 ¥${rec.fine}，驾照扣 ${rec.licensePoints} 分！`, 'danger');
+        }
+      }
+    }
+  }
+
+  private updateTraffic(dt: number): void {
+    const profile = getTrafficProfile(this.zone.id, this.period.id);
+
+    this.spawnTimer -= dt;
+    if (this.spawnTimer <= 0 && this.traffic.length < profile.maxActiveCars) {
+      this.spawnTimer = profile.spawnIntervalSec * (0.75 + Math.random() * 0.65);
+      this.spawnOneTrafficCar();
+    }
+
+    const keep: InternalTraffic3D[] = [];
+    for (const npc of this.traffic) {
+      if (npc.laneChangeCooldown > 0) npc.laneChangeCooldown -= dt;
+      if (npc.hitCooldown > 0) npc.hitCooldown -= dt;
+      if (npc.honkedReactTimer > 0) npc.honkedReactTimer -= dt;
+
+      let desiredSpeedMs = npc.spec.baseSpeedKmh / 3.6;
+      npc.braking = false;
+
+      // 遇红灯提前排队刹停
+      for (const inter of this.intersections) {
+        const d = inter.worldMeters - npc.worldMeters;
+        if (d > 2 && d < 32 && (inter.state === 'red' || inter.state === 'yellow')) {
+          desiredSpeedMs = Math.min(desiredSpeedMs, Math.max(0, (d - 4.5) * 0.6));
+          npc.braking = true;
+        }
+      }
+
+      // 同车道跟车防穿模
+      for (const other of this.traffic) {
+        if (other.id === npc.id) continue;
+        if (Math.abs(other.xMeters - npc.xMeters) < 1.8) {
+          const gap = other.worldMeters - npc.worldMeters;
+          if (gap > 0 && gap < 14) {
+            desiredSpeedMs = Math.min(desiredSpeedMs, Math.max(0, other.speedMs * 0.85));
+            npc.braking = true;
+          }
+        }
+      }
+
+      // 路怒随机变道
+      if (
+        npc.laneChangeCooldown <= 0 &&
+        npc.worldMeters > this.playerWorldMeters + 22 &&
+        npc.worldMeters < this.playerWorldMeters + 85 &&
+        Math.random() < profile.aggressiveLaneChangeRate * dt * 0.35
+      ) {
+        const curLane = this.getNearestLaneIndex(npc.xMeters);
+        const dir = Math.random() < 0.5 ? -1 : 1;
+        const target = curLane + dir;
+        if (target >= 0 && target < this.zone.lanes && this.isLaneClearForNpc(target, npc.worldMeters, npc.id)) {
+          npc.targetLane = target;
+          npc.turnSignal = dir as -1 | 1;
+          npc.laneChangeCooldown = 4.5;
+        }
+      }
+
+      npc.speedMs += (desiredSpeedMs - npc.speedMs) * Math.min(1, dt * 4);
+      npc.worldMeters += npc.speedMs * dt;
+
+      const targetX = this.getLaneCenterX(npc.targetLane);
+      const dx = targetX - npc.xMeters;
+      if (Math.abs(dx) > 0.06) {
+        const step = Math.sign(dx) * Math.min(Math.abs(dx), 3.6 * dt);
+        npc.xMeters += step;
+        npc.yaw = Math.sign(dx) * 0.12;
+      } else {
+        npc.xMeters = targetX;
+        npc.yaw *= 0.82;
+        if (npc.honkedReactTimer <= 0) npc.turnSignal = 0;
+      }
+
+      // 3D AABB 精准碰撞与惊险擦肩（米制单位）
+      const npcHalfW = npc.spec.isEbike ? 0.5 : npc.spec.kind === 'truck' ? 1.25 : 0.96;
+      const npcHalfL = npc.spec.isEbike ? 1.0 : npc.spec.kind === 'truck' ? 3.8 : 2.25;
+      const distX = Math.abs(npc.xMeters - this.playerXMeters);
+      const distZ = Math.abs(npc.worldMeters - this.playerWorldMeters);
+      const hitW = npcHalfW + 0.92;
+      const hitL = npcHalfL + 2.1;
+
+      if (distX < hitW && distZ < hitL && npc.hitCooldown <= 0) {
+        npc.hitCooldown = 1.25;
+        this.handleVehicleCollision(npc);
+      } else if (
+        !npc.nearMissed &&
+        Math.abs(this.signedSpeedKmh) > 58 &&
+        distX < hitW + 0.95 &&
+        distZ < hitL + 1.0 &&
+        npc.worldMeters < this.playerWorldMeters - 1.5
+      ) {
+        npc.nearMissed = true;
+        this.handleNearMiss();
+      }
+
+      if (npc.worldMeters > this.playerWorldMeters - 40 && npc.worldMeters < this.playerWorldMeters + 165) {
+        keep.push(npc);
+      }
+    }
+    this.traffic = keep;
+  }
+
+  private handleVehicleCollision(npc: InternalTraffic3D): void {
+    const type: PenaltyRecord['type'] = npc.spec.isLuxury
+      ? 'crash_luxury'
+      : npc.spec.isEbike
+      ? 'crash_ebike'
+      : 'crash_normal';
+    const rec = createPenaltyRecord(type, this.saveState.ownedGears);
+    this.penalties.push(rec);
+
+    const baseDmg = npc.spec.kind === 'truck' ? 26 : npc.spec.isEbike ? 12 : 18;
+    const realDmg = Math.max(5, Math.round(baseDmg * (1 - this.stats.damageReduction)));
+    this.durability = Math.max(0, this.durability - realDmg);
+    this.comfort = Math.max(0, this.comfort - (this.order.passenger.trait === 'fragile' ? 34 : 22));
+
+    const pushDir = this.playerXMeters >= npc.xMeters ? 1 : -1;
+    this.playerVx = pushDir * 5.2;
+    this.signedSpeedKmh *= 0.42;
+    this.hitStopTimer = npc.spec.isLuxury ? 0.085 : 0.05;
+    this.addTrauma(npc.spec.isLuxury ? 0.9 : 0.58);
+    this.damageFlashAlpha = 1.0;
+    audioEngine.playCrash(true);
+
+    this.callbacks.onToast(
+      npc.spec.isLuxury
+        ? `💥 惨撞天价豪车！${rec.label}：-¥${rec.fine}`
+        : `💥 撞到${npc.spec.name}！赔付 -¥${rec.fine}`,
+      'danger'
+    );
+
+    if (this.durability <= 0) {
+      this.finishTrip(false, '车辆严重撞毁抛锚，被迫呼叫拖车救援');
+    }
+  }
+
+  private handleBarrierScrape(): void {
+    const rec = createPenaltyRecord('crash_barrier', this.saveState.ownedGears);
+    this.penalties.push(rec);
+    const dmg = Math.max(4, Math.round(9 * (1 - this.stats.damageReduction)));
+    this.durability = Math.max(0, this.durability - dmg);
+    this.comfort = Math.max(0, this.comfort - 8);
+    this.addTrauma(0.32);
+    this.damageFlashAlpha = 0.55;
+    audioEngine.playCrash(false);
+    this.callbacks.onToast(`刮蹭路缘护栏，修车赔付 -¥${rec.fine}`, 'warn');
+    if (this.durability <= 0) {
+      this.finishTrip(false, '车身损毁抛锚，无法继续行驶');
+    }
+  }
+
+  private handleNearMiss(): void {
+    this.nearMissCount += 1;
+    this.nitroCharge = Math.min(100, this.nitroCharge + 14);
+    audioEngine.playNearMiss();
+    if (this.order.passenger.trait === 'motion_sick' || this.order.passenger.trait === 'fragile') {
+      this.comfort = Math.max(0, this.comfort - 7);
+      this.callbacks.onToast('😱 太贴近前车了！乘客吓得抓紧扶手', 'warn');
+    } else {
+      this.eventTipBonus += 12;
+      this.callbacks.onToast('⚡ 老司机极限擦肩！乘客佩服 +¥12 小费', 'good');
+    }
   }
 
   private finishTrip(success: boolean, failReason?: string): void {
@@ -932,93 +1047,93 @@ export class DrivingEngine {
     this.callbacks.onTripComplete(summary, this.durability, this.bonusLicenseDelta, this.viralBoostGained);
   }
 
-  private generateRoadInfrastructure(totalLengthMeters: number): void {
+  private generateRoadInfrastructure(totalMeters: number): void {
     this.intersections = [];
     this.cameras = [];
     this.quietZones = [];
 
-    // 红绿灯路口（每隔 260m~380m 设置一个，避免紧挨停靠点）
     if (this.zone.hasTrafficLights) {
-      let y = 180 + Math.random() * 90;
+      let y = 135 + Math.random() * 60;
       let id = 1;
-      while (y < totalLengthMeters - 120) {
-        if (Math.abs(y - this.order.pickupDistance) > 65 && Math.abs(y - this.mainDropoffY) > 65) {
+      while (y < totalMeters - 90) {
+        if (Math.abs(y - this.phaseTargetMeters) > 55 && Math.abs(y - this.mainDropoffMeters) > 55) {
           this.intersections.push({
             id: id++,
-            worldY: Math.round(y),
+            worldMeters: Math.round(y),
             state: 'green',
-            countdown: 5,
+            countdown: 6,
             triggeredFine: false,
           });
         }
-        y += 270 + Math.random() * 140;
+        y += 220 + Math.random() * 110;
       }
     }
 
-    // 测速电子眼（按区域密度分布）
-    const camGap = Math.max(240, Math.round(440 / Math.max(0.4, this.zone.cameraDensity)));
-    let cy = 220 + Math.random() * 120;
+    const camGap = Math.max(190, Math.round(340 / Math.max(0.4, this.zone.cameraDensity)));
+    let cy = 180 + Math.random() * 90;
     let camId = 1;
-    while (cy < totalLengthMeters - 100) {
+    while (cy < totalMeters - 80) {
       this.cameras.push({
         id: camId++,
-        worldY: Math.round(cy),
+        worldMeters: Math.round(cy),
         side: camId % 2 === 0 ? 'left' : 'right',
         triggered: false,
         flashAlpha: 0,
       });
-      cy += camGap + Math.random() * 160;
+      cy += camGap + Math.random() * 120;
     }
 
-    // 禁止鸣笛区域（医院/学校门口）
     if (this.zone.quietZoneRate > 0) {
-      let qy = 320 + Math.random() * 200;
+      let qy = 260 + Math.random() * 160;
       const labels = ['市第一人民医院', '实验小学门口', '图书馆静区'];
       let idx = 0;
-      while (qy < totalLengthMeters - 180) {
+      while (qy < totalMeters - 120) {
         if (Math.random() < this.zone.quietZoneRate + 0.25) {
           this.quietZones.push({
-            startY: Math.round(qy),
-            endY: Math.round(qy + 115),
+            startMeters: Math.round(qy),
+            endMeters: Math.round(qy + 95),
             label: labels[idx++ % labels.length],
           });
         }
-        qy += 460 + Math.random() * 240;
+        qy += 380 + Math.random() * 180;
       }
     }
   }
 
   private seedInitialTraffic(): void {
     const profile = getTrafficProfile(this.zone.id, this.period.id);
-    const initialCount = Math.min(5, Math.max(2, Math.floor(profile.maxActiveCars * 0.45)));
-    for (let i = 0; i < initialCount; i++) {
-      this.spawnOneTrafficCar(30 + i * 22);
+    const count = Math.min(5, Math.max(2, Math.floor(profile.maxActiveCars * 0.45)));
+    for (let i = 0; i < count; i++) {
+      this.spawnOneTrafficCar(38 + i * 24);
     }
   }
 
-  private spawnOneTrafficCar(fixedAheadMeters?: number): void {
+  private spawnOneTrafficCar(fixedAhead?: number): void {
     const lane = Math.floor(Math.random() * this.zone.lanes);
-    const worldY = this.playerWorldY + (fixedAheadMeters ?? 78 + Math.random() * 35);
+    const worldMeters = this.playerWorldMeters + (fixedAhead ?? 105 + Math.random() * 45);
+    const laneX = this.getLaneCenterX(lane);
 
-    // 避免同一位置重叠生成，且保证至少有一条车道留出缝隙防止“死墙”
+    // 避开停靠区正旁边，方便玩家靠边停车开门
+    if (Math.abs(worldMeters - this.phaseTargetMeters) < 22 && lane === this.zone.lanes - 1) return;
+
     const sameLaneConflict = this.traffic.some(
-      (t) => Math.abs(t.x - this.getLaneCenterX(lane)) < 26 && Math.abs(t.worldY - worldY) < 22
+      (t) => Math.abs(t.xMeters - laneX) < 1.8 && Math.abs(t.worldMeters - worldMeters) < 20
     );
     if (sameLaneConflict) return;
 
-    const occupiedAtBand = new Set(
+    const occupied = new Set(
       this.traffic
-        .filter((t) => Math.abs(t.worldY - worldY) < 16)
-        .map((t) => this.getNearestLaneIndex(t.x))
+        .filter((t) => Math.abs(t.worldMeters - worldMeters) < 16)
+        .map((t) => this.getNearestLaneIndex(t.xMeters))
     );
-    if (occupiedAtBand.size >= this.zone.lanes - 1) return;
+    if (occupied.size >= this.zone.lanes - 1) return;
 
     const spec = rollTrafficCarSpec(this.zone.id, this.period.id);
     this.traffic.push({
       id: this.nextEntityId++,
       spec,
-      x: this.getLaneCenterX(lane),
-      worldY,
+      xMeters: laneX,
+      worldMeters,
       speedMs: spec.baseSpeedKmh / 3.6,
       yaw: 0,
       braking: false,
@@ -1031,28 +1146,27 @@ export class DrivingEngine {
     });
   }
 
-  private isLaneClearForNpc(lane: number, worldY: number, ignoreId: number): boolean {
+  private isLaneClearForNpc(lane: number, worldMeters: number, ignoreId: number): boolean {
     const lx = this.getLaneCenterX(lane);
-    if (Math.abs(lx - this.playerX) < 32 && Math.abs(worldY - this.playerWorldY) < 15) return false;
+    if (Math.abs(lx - this.playerXMeters) < 2.2 && Math.abs(worldMeters - this.playerWorldMeters) < 14) return false;
     return !this.traffic.some(
-      (t) => t.id !== ignoreId && Math.abs(t.x - lx) < 28 && Math.abs(t.worldY - worldY) < 18
+      (t) => t.id !== ignoreId && Math.abs(t.xMeters - lx) < 2.0 && Math.abs(t.worldMeters - worldMeters) < 18
     );
   }
 
-  private isInQuietZone(worldY: number): boolean {
-    return this.quietZones.some((q) => worldY >= q.startY && worldY <= q.endY);
+  private isInQuietZone(worldMeters: number): boolean {
+    return this.quietZones.some((q) => worldMeters >= q.startMeters && worldMeters <= q.endMeters);
   }
 
   private getLaneCenterX(lane: number): number {
-    return this.roadLeft + (lane + 0.5) * this.laneWidth;
+    return -this.roadWidthMeters / 2 + (lane + 0.5) * LANE_WIDTH_METERS;
   }
 
-  private getNearestLaneIndex(x: number): number {
-    return Math.max(0, Math.min(this.zone.lanes - 1, Math.floor((x - this.roadLeft) / this.laneWidth)));
-  }
-
-  private applyComfortShake(amount: number): void {
-    this.comfort = Math.max(0, this.comfort - amount);
+  private getNearestLaneIndex(xMeters: number): number {
+    return Math.max(
+      0,
+      Math.min(this.zone.lanes - 1, Math.floor((xMeters + this.roadWidthMeters / 2) / LANE_WIDTH_METERS))
+    );
   }
 
   private addTrauma(amount: number): void {
@@ -1060,140 +1174,85 @@ export class DrivingEngine {
     this.trauma = Math.min(1, this.trauma + amount * mult);
   }
 
-  private addSkidMarkPair(alpha: number): void {
-    const yNow = this.playerWorldY;
-    const yPrev = yNow - Math.max(0.8, (this.playerSpeedKmh / 3.6) * 0.03);
-    this.skidMarks.push(
-      { x1: this.playerX - 11, worldY1: yPrev, x2: this.playerX - 11, worldY2: yNow, alpha },
-      { x1: this.playerX + 11, worldY1: yPrev, x2: this.playerX + 11, worldY2: yNow, alpha }
-    );
-    if (this.skidMarks.length > 90) {
-      this.skidMarks.splice(0, 2);
-    }
-  }
-
-  private spawnParticle(x: number, y: number, vx: number, vy: number, size: number, color: string, life: number): void {
-    this.particles.push({ x, y, vx, vy, size, color, life, maxLife: life, alpha: 0.9 });
-  }
-
-  private spawnFloatingText(x: number, y: number, text: string, color: string, scale = 1): void {
-    this.floatingTexts.push({
-      x: Math.max(85, Math.min(LOGICAL_WIDTH - 85, x)),
-      y,
-      text,
-      color,
-      life: 1.35,
-      maxLife: 1.35,
-      scale,
-    });
-  }
-
   private updateEffects(dt: number): void {
-    if (this.trauma > 0) this.trauma = Math.max(0, this.trauma - dt * 1.45);
+    if (this.trauma > 0) this.trauma = Math.max(0, this.trauma - dt * 1.5);
     this.shakeClock += dt * 34;
-    if (this.cameraFlashAlpha > 0) this.cameraFlashAlpha = Math.max(0, this.cameraFlashAlpha - dt * 2.4);
+    if (this.cameraFlashAlpha > 0) this.cameraFlashAlpha = Math.max(0, this.cameraFlashAlpha - dt * 2.5);
     if (this.damageFlashAlpha > 0) this.damageFlashAlpha = Math.max(0, this.damageFlashAlpha - dt * 2.6);
     if (this.tireSoundCooldown > 0) this.tireSoundCooldown -= dt;
-
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.life -= dt;
-      if (p.life <= 0) this.particles.splice(i, 1);
-    }
-
-    for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
-      const ft = this.floatingTexts[i];
-      ft.y -= 42 * dt;
-      ft.life -= dt;
-      if (ft.life <= 0) this.floatingTexts.splice(i, 1);
-    }
   }
 
-  private renderCurrentFrame(): void {
+  private getPassengerMoodText(): string {
+    if (this.phase === 'to_pickup') return '空车前往接驾';
+    if (!this.doorsLocked && Math.abs(this.signedSpeedKmh) > 25) return '快锁车门呀!';
+    if (this.comfort >= 85) return '非常满意 😊';
+    if (this.comfort >= 65) return '平稳乘车 🙂';
+    if (this.comfort >= 40) return '有点颠簸 😰';
+    return '抓紧扶手 😱';
+  }
+
+  private renderCurrent3DFrame(): void {
     const shake = this.trauma * this.trauma;
-    const shakeOffsetX = shake * 13 * Math.sin(this.shakeClock * 1.7);
-    const shakeOffsetY = shake * 9 * Math.sin(this.shakeClock * 2.3);
-    const shakeRoll = shake * 0.045 * Math.sin(this.shakeClock * 1.1);
+    const isPickup = this.phase === 'to_pickup' || this.phase === 'to_carpool_pickup';
+    const stopMarker: RenderStop3D = {
+      worldMeters: this.phaseTargetMeters,
+      isPickup,
+      label: isPickup ? this.order.pickupName : this.order.dropoffName,
+      passengerWalkProgress: this.passengerWalkProgress,
+      passengerVisible: isPickup || this.boardingStatus === 'boarding_anim',
+    };
 
-    const stopMarker = this.buildCurrentStopMarker();
-    const inp = { brake: this.playerSpeedKmh > 3 && this.skidMarks.length > 0 };
+    const targetLabel =
+      this.phase === 'to_pickup'
+        ? this.order.pickupName
+        : this.phase === 'to_carpool_pickup' && this.activeCarpool
+        ? `接 ${this.activeCarpool.passenger.name}`
+        : this.phase === 'carrying_carpool' && this.activeCarpool
+        ? this.activeCarpool.dropoffName
+        : this.order.dropoffName;
 
-    this.renderer.render({
-      zone: this.zone,
-      period: this.period,
-      weather: this.weather,
-      carDef: this.stats.car,
+    this.renderer3d.render({
       timeSec: this.timeSec,
-      playerX: this.playerX,
-      playerWorldY: this.playerWorldY,
-      playerSpeedKmh: this.playerSpeedKmh,
+      cameraMode: this.cameraMode,
+      playerXMeters: this.playerXMeters,
+      playerWorldMeters: this.playerWorldMeters,
+      playerSpeedKmh: Math.abs(this.signedSpeedKmh),
+      signedSpeedKmh: this.signedSpeedKmh,
       playerYaw: this.playerYaw,
-      playerBraking: this.playerSpeedKmh < 18 || inp.brake && this.tireSoundCooldown > 0.35,
-      playerNitro: this.nitroActive,
-      playerHornFlash: this.hornFlash,
-      roadLeft: this.roadLeft,
-      roadWidth: this.roadWidth,
-      laneWidth: this.laneWidth,
+      playerPitch: this.playerPitch,
+      playerRoll: this.playerRoll,
+      steerAngleRad: this.steerAngleRad,
+      gear: this.gear,
+      braking: this.brakingVisual,
+      nitroActive: this.nitroActive,
+      doorsLocked: this.doorsLocked,
+      doorOpenAmount: this.doorOpenAmount,
+      wipersOn: this.wipersOn,
+      boardingStatus: this.boardingStatus,
+      targetLabel,
+      distanceRemaining: Math.max(0, Math.round(this.phaseTargetMeters - this.playerWorldMeters)),
+      passengerAvatar: this.order.passenger.avatar,
+      passengerMood: this.getPassengerMoodText(),
       traffic: this.traffic,
       intersections: this.intersections,
       cameras: this.cameras,
-      quietZones: this.quietZones,
       stopMarker,
-      particles: this.particles,
-      skidMarks: this.skidMarks,
-      floatingTexts: this.floatingTexts,
-      shakeOffsetX,
-      shakeOffsetY,
-      shakeRoll,
+      shakeOffsetX: shake * 12 * Math.sin(this.shakeClock * 1.7),
+      shakeOffsetY: shake * 8 * Math.sin(this.shakeClock * 2.3),
+      shakeRoll: shake * 0.045 * Math.sin(this.shakeClock * 1.1),
       cameraFlashAlpha: this.cameraFlashAlpha,
       damageFlashAlpha: this.damageFlashAlpha,
     });
   }
 
-  private buildCurrentStopMarker(): RenderStopMarker | null {
-    if (this.phase === 'to_pickup') {
-      return {
-        worldY: this.phaseTargetY,
-        kind: 'pickup',
-        label: this.order.pickupName,
-        avatar: this.order.passenger.avatar,
-      };
-    }
-    if (this.phase === 'to_carpool_pickup' && this.activeCarpool) {
-      return {
-        worldY: this.phaseTargetY,
-        kind: 'carpool_pickup',
-        label: `接拼友 ${this.activeCarpool.passenger.name}`,
-        avatar: this.activeCarpool.passenger.avatar,
-      };
-    }
-    if (this.phase === 'carrying_carpool' && this.activeCarpool) {
-      return {
-        worldY: this.phaseTargetY,
-        kind: 'carpool_dropoff',
-        label: this.activeCarpool.dropoffName,
-        avatar: this.activeCarpool.passenger.avatar,
-      };
-    }
-    return {
-      worldY: this.phaseTargetY,
-      kind: 'dropoff',
-      label: this.order.dropoffName,
-      avatar: '🏁',
-    };
-  }
-
   private emitHud(): void {
-    const distRem = Math.max(0, Math.round(this.phaseTargetY - this.playerWorldY));
-    const totalPhaseDist = Math.max(1, Math.round(this.phaseTargetY - this.phaseStartY));
+    const distRem = Math.round(this.phaseTargetMeters - this.playerWorldMeters);
+    const totalPhaseDist = Math.max(1, Math.round(this.phaseTargetMeters - this.phaseStartMeters));
 
-    // 查找最近的前方红绿灯与电子眼预警
     let lightWarn: DrivingHudState['trafficLightWarning'];
     for (const inter of this.intersections) {
-      const d = inter.worldY - this.playerWorldY;
-      if (d > -2 && d < 145) {
+      const d = inter.worldMeters - this.playerWorldMeters;
+      if (d > -2 && d < 120) {
         lightWarn = { state: inter.state, distance: Math.max(0, Math.round(d)), countdown: inter.countdown };
         break;
       }
@@ -1202,12 +1261,31 @@ export class DrivingEngine {
     let radarWarn: string | undefined;
     if (this.saveState.ownedGears.includes('radar_detector')) {
       for (const cam of this.cameras) {
-        const d = cam.worldY - this.playerWorldY;
-        if (d > 0 && d < 320) {
-          radarWarn = `前方 ${Math.round(d)}m 电子眼测速 · 限速 ${this.zone.speedLimit}`;
+        const d = cam.worldMeters - this.playerWorldMeters;
+        if (d > 0 && d < 260) {
+          radarWarn = `前方 ${Math.round(d)}m 电子眼 · 限速 ${this.zone.speedLimit}`;
           break;
         }
       }
+    }
+
+    const isPickup = this.phase === 'to_pickup' || this.phase === 'to_carpool_pickup';
+    let boardingPrompt: string | undefined;
+    if (this.boardingStatus === 'need_stop') {
+      boardingPrompt =
+        distRem < -15
+          ? '🔄 冲过站啦！挂 R 档倒回光柱停车'
+          : isPickup
+          ? '🛑 已到上车点！踩刹车停稳接乘客'
+          : '🛑 已到终点光柱！踩刹车停稳';
+    } else if (this.boardingStatus === 'need_unlock') {
+      boardingPrompt = isPickup
+        ? '🔓 已停稳！点击下方「解锁车门」让乘客上车！'
+        : '🔓 已停稳！点击下方「解锁车门」放乘客下车结算！';
+    } else if (this.boardingStatus === 'boarding_anim') {
+      boardingPrompt = isPickup ? '🚪 3D 车门开启，乘客正在上车…' : '🚪 3D 车门开启，乘客正在下车…';
+    } else if (this.boardingStatus === 'need_lock_hint') {
+      boardingPrompt = '🔒 乘客已上车！建议点击「锁门」并挂 D 档出发';
     }
 
     const targetLabel =
@@ -1221,11 +1299,20 @@ export class DrivingEngine {
 
     this.callbacks.onHudUpdate({
       phase: this.phase,
-      speedKmh: Math.round(this.playerSpeedKmh),
+      cameraMode: this.cameraMode,
+      gear: this.gear,
+      doorsLocked: this.doorsLocked,
+      doorOpen: this.doorOpenAmount > 0.15,
+      wipersOn: this.wipersOn,
+      boardingStatus: this.boardingStatus,
+      boardingPrompt,
+      steerAngleRad: this.steerAngleRad,
+      speedKmh: Math.round(Math.abs(this.signedSpeedKmh)),
+      signedSpeedKmh: Math.round(this.signedSpeedKmh),
       maxSpeedKmh: this.stats.maxSpeed,
       speedLimitKmh: this.zone.speedLimit,
-      isSpeeding: this.playerSpeedKmh > this.zone.speedLimit + 5,
-      distanceRemaining: distRem,
+      isSpeeding: Math.abs(this.signedSpeedKmh) > this.zone.speedLimit + 5,
+      distanceRemaining: Math.max(0, distRem),
       totalPhaseDistance: totalPhaseDist,
       timeRemaining: Math.round(this.timeRemaining),
       comfort: Math.round(this.comfort),
@@ -1234,14 +1321,15 @@ export class DrivingEngine {
       nitroCharge: Math.round(this.nitroCharge),
       nitroActive: this.nitroActive,
       radarWarning: radarWarn,
-      quietZoneActive: this.isInQuietZone(this.playerWorldY),
+      quietZoneActive: this.isInQuietZone(this.playerWorldMeters),
       trafficLightWarning: lightWarn,
-      inStopZone: Math.abs(this.phaseTargetY - this.playerWorldY) <= 18,
+      inStopZone: Math.abs(distRem) <= 15,
       zoneName: this.zone.name,
       weather: this.weather,
       targetLabel,
       passengerName: this.order.passenger.name,
       passengerAvatar: this.order.passenger.avatar,
+      passengerMood: this.getPassengerMoodText(),
       hasCarpool: this.carpoolPickedUp && !this.carpoolCompleted,
       totalFinesThisTrip: this.penalties.reduce((s, p) => s + p.fine, 0),
       totalEventDelta: this.eventMoneyDelta + this.eventTipBonus,

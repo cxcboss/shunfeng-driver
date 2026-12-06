@@ -52,7 +52,8 @@ export function createInitialSave(): SaveState {
     viralBoostTrips: 0,
     reviews: [],
     achievements: [],
-    controlMode: 'drag',
+    controlMode: 'wheel',
+    cameraMode: 'cockpit',
     muted: false,
     reducedShake: false,
   };
@@ -125,7 +126,8 @@ export function sanitizeSave(raw: unknown): SaveState | null {
     achievements: Array.isArray(obj.achievements)
       ? obj.achievements.filter((a): a is string => typeof a === 'string')
       : [],
-    controlMode: obj.controlMode === 'buttons' ? 'buttons' : 'drag',
+    controlMode: obj.controlMode === 'buttons' ? 'buttons' : 'wheel',
+    cameraMode: obj.cameraMode === 'chase' ? 'chase' : 'cockpit',
     muted: Boolean(obj.muted),
     reducedShake: Boolean(obj.reducedShake),
   };

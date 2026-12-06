@@ -307,6 +307,20 @@ export interface TripSummary {
   undercoverCopBonus?: number;
 }
 
+/** 摄像机视角模式：第一人称驾驶舱 / 第三人称车外追尾 */
+export type CameraViewMode = 'cockpit' | 'chase';
+
+/** 汽车档位：驻车 / 倒车 / 前进 */
+export type GearShift = 'P' | 'R' | 'D';
+
+/** 乘客上下车流程状态 */
+export type BoardingStatus =
+  | 'driving'           // 正常行驶中
+  | 'need_stop'         // 已进站，请踩刹车停稳
+  | 'need_unlock'       // 已停稳，请按解锁键让乘客上/下车！
+  | 'boarding_anim'     // 3D 乘客正在跑向车门并开关门上/下车
+  | 'need_lock_hint';   // 乘客已坐好，建议锁好车门挂 D 档发车
+
 /** 玩家完整存档状态 */
 export interface SaveState {
   version: number;
@@ -347,8 +361,10 @@ export interface SaveState {
   reviews: ReviewEntry[];
   /** 已解锁成就 ID */
   achievements: string[];
-  /** 偏好操控方式 */
-  controlMode: 'drag' | 'buttons';
+  /** 偏好操控方式：方向盘搓动 / 左右按钮 */
+  controlMode: 'wheel' | 'buttons';
+  /** 默认驾驶视角：第一人称车内 / 第三人称车外 */
+  cameraMode: CameraViewMode;
   /** 静音开关 */
   muted: boolean;
   /** 减少屏幕震动辅助选项 */
@@ -358,7 +374,16 @@ export interface SaveState {
 /** 驾驶实时 HUD 快照 */
 export interface DrivingHudState {
   phase: 'to_pickup' | 'carrying' | 'to_carpool_pickup' | 'carrying_carpool';
+  cameraMode: CameraViewMode;
+  gear: GearShift;
+  doorsLocked: boolean;
+  doorOpen: boolean;
+  wipersOn: boolean;
+  boardingStatus: BoardingStatus;
+  boardingPrompt?: string;
+  steerAngleRad: number; // 方向盘视觉转角
   speedKmh: number;
+  signedSpeedKmh: number;
   maxSpeedKmh: number;
   speedLimitKmh: number;
   isSpeeding: boolean;
@@ -379,6 +404,7 @@ export interface DrivingHudState {
   targetLabel: string;
   passengerName: string;
   passengerAvatar: string;
+  passengerMood: string;
   hasCarpool: boolean;
   totalFinesThisTrip: number;
   totalEventDelta: number;

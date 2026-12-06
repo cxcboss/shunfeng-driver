@@ -14,7 +14,7 @@ import { TRAFFIC_QUIZZES } from './data/events';
 import { TIME_PERIODS } from './data/maps';
 import { DrivingEngine } from './game/DrivingEngine';
 import { InputController } from './game/InputController';
-import type { GearId, MapZoneId, RideOrder, SaveState, UpgradeSlotId } from './types';
+import type { GearId, GearShift, MapZoneId, RideOrder, SaveState, UpgradeSlotId } from './types';
 import { UIManager } from './ui/UIManager';
 
 /**
@@ -51,12 +51,16 @@ class ShunfengApp {
     });
 
     const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
-    this.input = new InputController(canvas);
+    this.input = new InputController();
     this.bindDrivingButtons();
 
     this.driving = new DrivingEngine(canvas, this.input, {
       onHudUpdate: (hud) => this.ui.updateDrivingHud(hud, this.state.controlMode),
       onToast: (msg, tone) => this.ui.toast(msg, tone),
+      onCameraModeChange: (mode) => {
+        this.state.cameraMode = mode;
+        saveGameState(this.state);
+      },
       onRoadEvent: (ev) => {
         this.ui.showRoadEventModal(ev, this.state, (opt) => {
           this.driving.resolveRoadEventOption(opt);
@@ -90,12 +94,24 @@ class ShunfengApp {
   }
 
   private bindDrivingButtons(): void {
-    this.input.bindControlButton(document.getElementById('ctrl-left'), 'left');
-    this.input.bindControlButton(document.getElementById('ctrl-right'), 'right');
-    this.input.bindControlButton(document.getElementById('ctrl-gas'), 'gas');
-    this.input.bindControlButton(document.getElementById('ctrl-brake'), 'brake');
-    this.input.bindControlButton(document.getElementById('ctrl-nitro'), 'nitro');
-    this.input.bindControlButton(document.getElementById('ctrl-horn'), 'horn');
+    this.input.bindSteeringWheel(document.getElementById('ctrl-wheel'));
+    this.input.bindHoldButton(document.getElementById('ctrl-left'), 'left');
+    this.input.bindHoldButton(document.getElementById('ctrl-right'), 'right');
+    this.input.bindHoldButton(document.getElementById('ctrl-gas'), 'gas');
+    this.input.bindHoldButton(document.getElementById('ctrl-brake'), 'brake');
+    this.input.bindHoldButton(document.getElementById('ctrl-nitro'), 'nitro');
+    this.input.bindTapButton(document.getElementById('ctrl-horn'), 'horn');
+    this.input.bindTapButton(document.getElementById('ctrl-door-lock'), 'lock');
+    this.input.bindTapButton(document.getElementById('btn-camera-switch'), 'camera');
+    this.input.bindTapButton(document.getElementById('ctrl-wipers'), 'wipers');
+
+    document.querySelectorAll('.gear-btn').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const g = (btn as HTMLElement).dataset.gear as GearShift | undefined;
+        if (g) this.input.requestGear(g);
+      });
+    });
   }
 
   private bindStaticDomEvents(): void {
@@ -163,11 +179,22 @@ class ShunfengApp {
 
     // 操控模式切换
     document.getElementById('btn-toggle-control')?.addEventListener('click', () => {
-      this.state.controlMode = this.state.controlMode === 'drag' ? 'buttons' : 'drag';
+      this.state.controlMode = this.state.controlMode === 'wheel' ? 'buttons' : 'wheel';
       saveGameState(this.state);
       this.renderLobbyAll();
       this.ui.toast(
-        this.state.controlMode === 'drag' ? '已切换为：单指滑动丝滑转向' : '已切换为：左右按钮转向',
+        this.state.controlMode === 'wheel' ? '已切换为：拟真手搓大方向盘' : '已切换为：左右按钮转向',
+        'info'
+      );
+    });
+
+    // 默认 3D 驾驶视角偏好切换
+    document.getElementById('btn-toggle-camera-pref')?.addEventListener('click', () => {
+      this.state.cameraMode = this.state.cameraMode === 'cockpit' ? 'chase' : 'cockpit';
+      saveGameState(this.state);
+      this.renderLobbyAll();
+      this.ui.toast(
+        this.state.cameraMode === 'cockpit' ? '默认视角：第一人称车内驾驶舱' : '默认视角：第三人称车外追尾',
         'info'
       );
     });

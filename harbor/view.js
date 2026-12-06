@@ -1,4 +1,4 @@
-import {T,C,group,box,round,bar,cyl,bake,softShadow,canvasTexture,mix,clamp,angleDiff,smooth} from './art.js';
+import {T,C,group,box,round,bar,cyl,bake,softShadow,canvasTexture,mix,clamp,angleDiff,smooth,useLeanMaterials} from './art.js';
 import {loadMeshes,model} from './assets.js';
 import {buildCab,buildPerson,animatePerson} from './cab.js';
 import {buildTown} from './scenery.js';
@@ -7,13 +7,15 @@ import {streetY,atDistance} from './town.js';
 import {signal} from './traffic.js';
 
 const up=new T.Vector3(0,1,0);
-function lightRig(scene,mobile){
+function lightRig(scene,mobile,lean){
   scene.background=new T.Color('#b2d9d6');scene.fog=new T.Fog('#c7dfd9',69,186);
+  if(!lean){
   const env=canvasTexture('sky-reflections',512,256,(c,w,h)=>{
     const grad=c.createLinearGradient(0,0,0,h);
     for(const [a,v] of [[0,'#88becb'],[.39,'#cbe0dc'],[.49,'#fff0ce'],[.55,'#77998d'],[1,'#b8a98d']])grad.addColorStop(a,v);
     c.fillStyle=grad;c.fillRect(0,0,w,h);c.fillStyle='#fff6df';c.fillRect(30,65,95,12);c.fillRect(295,83,65,7);
   });env.mapping=T.EquirectangularReflectionMapping;scene.environment=env;scene.environmentIntensity=.22;
+  }
   scene.add(new T.HemisphereLight('#e8f0e7','#a2b5b0',1.36));
   const sun=new T.DirectionalLight('#fff0ce',2.35);sun.position.set(-48,85,39);
   sun.castShadow=true;sun.shadow.mapSize.setScalar(mobile?1024:2048);
@@ -73,14 +75,17 @@ function clip(a,b,o,pad){
   return t0;
 }
 export async function makeView(canvas,game){
-  await loadMeshes();
   const mobile=matchMedia('(pointer:coarse)').matches || innerHeight<520;
-  const renderer=new T.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance',alpha:false});
-  const maxRatio=Math.min(devicePixelRatio,mobile?1.4:1.5);renderer.setPixelRatio(maxRatio);
-  renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFShadowMap;
+  const renderer=new T.WebGLRenderer({canvas,antialias:false,powerPreference:'high-performance',alpha:false});
+  const gl=renderer.getContext(),gpu=gl.getExtension('WEBGL_debug_renderer_info');
+  const software=gpu&&/swiftshader|llvmpipe|software/i.test(gl.getParameter(gpu.UNMASKED_RENDERER_WEBGL));
+  const compactDevice=mobile&&(navigator.deviceMemory||8)<=4&&(navigator.hardwareConcurrency||8)<=6;
+  const lean=software||compactDevice;await useLeanMaterials(lean);await loadMeshes();
+  const maxRatio=software?1:Math.min(devicePixelRatio,mobile?1.35:1.5);renderer.setPixelRatio(maxRatio);
+  renderer.shadowMap.enabled=!lean;renderer.shadowMap.type=T.PCFShadowMap;
   renderer.shadowMap.autoUpdate=false;renderer.shadowMap.needsUpdate=true;
   renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=.97;
-  const scene=new T.Scene();lightRig(scene,mobile);
+  const scene=new T.Scene();lightRig(scene,mobile,lean);
   const town=buildTown(scene),lights=trafficLights(scene,town.solids);
   const cab=buildCab(game.career.stamps.length>=4?2:game.career.stamps.length>=2?1:0);scene.add(cab.root);
   const traffic=game.traffic.map(n=>{
@@ -184,7 +189,7 @@ export async function makeView(canvas,game){
       frameSum+=dt;frameCount++;
       if(frameCount>=55){
         const mean=frameSum/frameCount,current=renderer.getPixelRatio();
-        const ratio=mean>.038?Math.max(Math.min(.85,maxRatio),current-.16):mean<.019?Math.min(maxRatio,current+.055):current;
+        const ratio=mean>.038?Math.max(Math.min(software?.72:.78,maxRatio),current-.16):mean<.019?Math.min(maxRatio,current+.055):current;
         if(Math.abs(current-ratio)>.025)renderer.setPixelRatio(ratio);
         frameCount=0;frameSum=0;
       }

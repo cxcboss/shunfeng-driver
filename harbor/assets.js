@@ -1,4 +1,4 @@
-import { T,group } from './art.js';
+import { T,group,isLean,sharedSurface } from './art.js';
 import { unzlibSync } from 'three/addons/libs/fflate.module.js';
 import libraryUrl from './assets/harbor-meshes.bin?url';
 
@@ -40,24 +40,25 @@ export async function loadMeshes(){
       const coords=new Uint16Array(data,off,n);off+=n*2;
       const normals=new Int8Array(data,off,n);off+=n;
       const colors=new Uint8Array(data,off,n);off+=n;
-      const positions=new Float32Array(n),linear=new Uint8Array(n),normal=new Float32Array(n);
+      const positions=new Float32Array(n),linear=new Float32Array(n),normal=new Float32Array(n);
       for(let i=0;i<p.v;i++){
         const j=i*3;
         const color=harmonize(colors[j],colors[j+1],colors[j+2],name,coords[j+1]/65535);
         for(let k=0;k<3;k++){
           positions[j+k]=p.min[k]+coords[j+k]*p.span[k]/65535;
-          normal[j+k]=normals[j+k]/127;linear[j+k]=toLinear[color[k]];
+          normal[j+k]=normals[j+k]/127;linear[j+k]=toLinear[color[k]]/255;
         }
       }
       const geo=new T.BufferGeometry();
       geo.setAttribute('position',new T.BufferAttribute(positions,3));
       geo.setAttribute('normal',new T.BufferAttribute(normal,3));
-      geo.setAttribute('color',new T.BufferAttribute(linear,3,true));
+      geo.setAttribute('color',new T.BufferAttribute(linear,3));
       geo.setIndex(new T.BufferAttribute(new Uint16Array(data,off,p.n),1));
       geo.computeBoundingBox();const center=new T.Vector3();
       if(p.id.startsWith('wheel'))geo.boundingBox.getCenter(center);
       geo.translate(-center.x,-center.y,-center.z);
-      const mesh=new T.Mesh(geo,name.startsWith('building')?clay:paint);
+      const mat=isLean()?sharedSurface(name.startsWith('building')?'clay':'enamel'):name.startsWith('building')?clay:paint;
+      const mesh=new T.Mesh(geo,mat);
       mesh.name=p.id;mesh.position.copy(center);mesh.castShadow=true;mesh.receiveShadow=true;root.add(mesh);
       if(p.id.startsWith('wheel'))wheels.push(mesh);
     }

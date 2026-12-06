@@ -1,4 +1,4 @@
-import {T,C,group,part,box,round,ball,bar,cyl,ring,panel,bake,label,decal,canvasTexture,seedRandom,clamp,mix} from './art.js';
+import {T,C,group,part,box,round,ball,bar,cyl,ring,panel,bake,label,decal,canvasTexture,seedRandom,clamp,mix,mappedMaterial,isLean,softShadow} from './art.js';
 import {model} from './assets.js';
 import {GRID,ROAD,CURVE,LIMIT,blocks,edges,nodes,stops,station,streetY} from './town.js';
 
@@ -39,7 +39,7 @@ function roadStrip(parent,edge){
     }
   });
   grain.wrapT=T.RepeatWrapping;
-  const roadMat=roadStrip.mat??=new T.MeshStandardMaterial({map:grain,roughness:.92});
+  const roadMat=roadStrip.mat??=mappedMaterial({map:grain});
   parent.add(new T.Mesh(geo,roadMat));
   const stripe=(u,len,lateral,w,col)=>{
     const x=edge.a.x+edge.dx*u-edge.dz*lateral,z=edge.a.z+edge.dz*u+edge.dx*lateral;
@@ -358,6 +358,10 @@ export function buildTown(scene){
   ];
   for(const [name,x,z,w,yaw] of lots){
     const house=model(city,name,x,.17,z,w,'x',yaw);
+    if(isLean()){
+      const patch=softShadow(city,house.size.x*1.30,house.size.z*1.27,.24);
+      patch.position.set(x+.35,.193,z-.23);patch.rotation.z=yaw;
+    }
     register(x,z,house.size.x/2,house.size.z/2,yaw,house.size.y+.18);
     round(city,'#ada786',x,.105,z,Math.abs(Math.cos(yaw))>.5?house.size.x+.45:house.size.z+.45,.15,
       Math.abs(Math.cos(yaw))>.5?house.size.z+.45:house.size.x+.45,.06);
@@ -451,6 +455,6 @@ export function buildTown(scene){
     const g=group(city,Math.cos(a)*139,24+rng()*15,Math.sin(a)*139,-a-Math.PI/2);
     for(let k=0;k<4;k++)ball(g,'#fff4d4',(k-1.5)*w*.74,k%2*.75,0,w,1.6+(k%2)*1.1,2.5,'bright');
   }
-  bake(city,24,true);
+  bake(city,isLean()?34:24,true);
   return {solids,update(t){for(const fn of update)fn(t)}};
 }

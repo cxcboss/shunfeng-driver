@@ -86,14 +86,14 @@ function wheel(p,x,z,front){
   const tire=part(spin,new T.LatheGeometry(profile.map(([r,v])=>new T.Vector2(r,v)),32),rubber);
   tire.rotation.z=Math.PI/2;
   const hub=cyl(spin,nickel,0,0,0,.252,.252,.219,32,'metal');hub.rotation.z=Math.PI/2;
-  for(const s of [-1,1]){
+  for(const s of [Math.sign(x)]){
     ring(spin,ivory,s*.111,0,0,.275,.023,'enamel').rotation.y=Math.PI/2;
     ball(spin,'#526f70',s*.112,0,0,.023,.207,.207,'metal');
     ball(spin,nickel,s*.137,0,0,.036,.145,.145,'metal');
     cyl(spin,'#e2a044',s*.166,0,0,.055,.055,.015,12,'enamel').rotation.z=Math.PI/2;
     for(let i=0;i<6;i++){
       const a=i*Math.PI/3;
-      ball(spin,dark,s*.127,.174*Math.cos(a),.174*Math.sin(a),.007,.023,.023);
+      const lug=cyl(spin,dark,s*.128,.174*Math.cos(a),.174*Math.sin(a),.022,.022,.009,7);lug.rotation.z=Math.PI/2;
     }
   }
   bake(spin,0,false);return {pivot,spin,front};
